@@ -5,11 +5,15 @@ This document contains lessons learned and troubleshooting steps for Zoom App de
 ## Test Zoom meeting invitations
 
 1. In the Development version of the Zoom app, set the HTTPS Home URL and add its hostname under **Features → Surface → Domain allow list**. The game loads scripts from `appssdk.zoom.us` and `cdn.jsdelivr.net`.
-2. On the same page, enable **Zoom App SDK** and select `getAppContext` and `sendAppInvitationToAllParticipants`. Use the same Zoom client ID and secret in the game server and in the Zoom environment you are testing.
+2. On the same page, enable **Zoom App SDK** and select `getAppContext`, `sendAppInvitationToAllParticipants`, `authorize`, and `onAuthorized`. Enable **In-client OAuth** and include the Home URL in the OAuth allow list.
 3. Add the Development app from **Local Test** and open it from **Apps → My Apps** in a Zoom desktop meeting. Use one Zoom account with a test hosting entitlement and another account without one. Both need access to the test version of the Zoom app.
 4. Choose two players and click **Create lobby and invite**. Accept the Zoom invitation on the second account. Confirm both players see the same lobby, the guest sees no payment prompt, and the round starts when both select **Ready**.
 
 An installed app invitation opens the lobby. Anyone new to the app may need to authorize it in Zoom. A normal browser tab shows the welcome screen. [Zoom invitation guide](https://developers.zoom.us/docs/zoom-apps/guides/invite-participants/)
+
+For Development, set the matching `ZOOM_CLIENT_ID` and `ZOOM_CLIENT_SECRET` on Fly.io. To test the Production Beta on the same deployment, add its separate pair as `ZOOM_PRODUCTION_CLIENT_ID` and `ZOOM_PRODUCTION_CLIENT_SECRET` in Fly secrets. The server uses the pair that verifies the incoming Zoom meeting context.
+
+A host with a paid license opens the setup screen directly. An unpaid host can select **Sign in to host**, complete authorization in the Zoom panel, and open the existing Stripe checkout. The server uses the Zoom profile to create a session and discards the tokens from this in-client sign-in. [Zoom in-client OAuth guide](https://developers.zoom.us/docs/zoom-apps/authentication/#implement-in-client-oauth)
 
 ## 🚨 Critical OAuth Fixes Applied
 

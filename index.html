@@ -500,7 +500,8 @@
 
     <script nonce="{{CSP_NONCE}}">
         // ===== AUTH & PAYMENT (from Zoom integration) =====
-        let currentUser = null;
+        let purchaseSessionId = null;
+        let pendingSignIn = null;
         let canSendInvitations = false;
         const authStatus = document.getElementById('authStatus');
         const zoomLoginBtn = document.getElementById('zoomLoginBtn');
@@ -509,21 +510,78 @@
         const inviteStatus = document.getElementById('inviteStatus');
         const inviteAgainBtn = document.getElementById('inviteAgainBtn');
 
-        function loginWithZoom() {
-            window.location.href = '/auth/zoom';
+        function showPurchaseButton(sessionId) {
+            purchaseSessionId = sessionId;
+            zoomLoginBtn.textContent = 'GET HOSTING ACCESS';
+            zoomLoginBtn.onclick = initiatePayment;
+            zoomLoginBtn.style.display = 'block';
+        }
+
+        async function loginWithZoom() {
+            zoomLoginBtn.disabled = true;
+            authStatus.textContent = 'Waiting for Zoom sign-in…';
+            try {
+                const { context } = await zoomSdk.getAppContext();
+                const response = await fetch('/auth/client/start', {
+                    method: 'POST',
+                    headers: { Authorization: `ZoomApp ${context}` }
+                });
+                const challenge = await response.json();
+                if (!response.ok) throw new Error(challenge.error);
+
+                pendingSignIn = {
+                    state: challenge.state,
+                    timeout: setTimeout(() => {
+                        pendingSignIn = null;
+                        zoomLoginBtn.disabled = false;
+                        authStatus.textContent = 'Zoom sign-in timed out. Try again.';
+                    }, 90_000)
+                };
+                await zoomSdk.authorize({ codeChallenge: challenge.codeChallenge, state: challenge.state });
+            } catch {
+                if (pendingSignIn) clearTimeout(pendingSignIn.timeout);
+                pendingSignIn = null;
+                zoomLoginBtn.disabled = false;
+                authStatus.textContent = 'Zoom could not start sign-in. Check that In-client OAuth is enabled, then reopen the game.';
+            }
+        }
+
+        async function finishZoomSignIn(event) {
+            if (!pendingSignIn || event.state !== pendingSignIn.state) return;
+            clearTimeout(pendingSignIn.timeout);
+            pendingSignIn = null;
+            try {
+                if (!event.result || !event.code) {
+                    authStatus.textContent = 'Zoom sign-in was cancelled. Select Sign in to host to try again.';
+                    return;
+                }
+                const { context } = await zoomSdk.getAppContext();
+                const response = await fetch('/auth/client/finish', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json', Authorization: `ZoomApp ${context}` },
+                    body: JSON.stringify({ code: event.code, state: event.state, redirectUri: event.redirectUri })
+                });
+                const data = await response.json();
+                if (!response.ok) {
+                    authStatus.textContent = data.error;
+                    return;
+                }
+                localStorage.setItem('tronSessionId', data.sessionId);
+                showPurchaseButton(data.sessionId);
+                authStatus.textContent = 'Signed in. Get hosting access to start your own lobby.';
+            } catch {
+                authStatus.textContent = 'Zoom sign-in could not finish. Try again.';
+            } finally {
+                zoomLoginBtn.disabled = false;
+            }
         }
 
         async function initiatePayment() {
-            if (!currentUser) {
-                alert('User information not available. Please try logging in again.');
-                return;
-            }
-
+            if (!purchaseSessionId) return;
             try {
                 const response = await fetch('/create-payment-session', {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ zoomUserId: currentUser.id })
+                    headers: { Authorization: `Bearer ${purchaseSessionId}` }
                 });
 
                 const data = await response.json();
@@ -558,38 +616,26 @@
             return currentUserSessionId;
         }
 
-        async function getPurchaseSession(currentUserSessionId) {
-            if (currentUserSessionId) {
-                try {
-                    const response = await fetch('/auth/status', {
-                        headers: { Authorization: 'Bearer ' + currentUserSessionId }
-                    });
-                    if (!response.ok) throw new Error('Could not check your session');
-                    const data = await response.json();
-                    currentUser = data.authenticated ? data.user : null;
-                    if (!currentUser) {
-                        localStorage.removeItem('tronSessionId');
-                    }
-                } catch {
-                    currentUser = null;
-                }
-            }
-        }
-
         async function openZoomGame() {
             try {
                 const sessionId = savePurchaseSession();
                 const config = await zoomSdk.config({
                     version: '0.16',
-                    capabilities: ['getAppContext', 'sendAppInvitationToAllParticipants']
+                    capabilities: ['getAppContext', 'sendAppInvitationToAllParticipants', 'authorize', 'onAuthorized']
                 });
                 const launch = document.querySelector('meta[name="zoom-invite-context"]');
                 const context = launch.content || (await zoomSdk.getAppContext()).context;
                 launch.remove();
                 const response = await fetch('/api/lobby-access', {
-                    headers: { Authorization: `ZoomApp ${context}` }
+                    headers: {
+                        Authorization: `ZoomApp ${context}`,
+                        ...(sessionId ? { 'X-Game-Session': sessionId } : {})
+                    }
                 });
-                if (!response.ok) return;
+                if (!response.ok) {
+                    authStatus.textContent = 'This Zoom launch could not be verified. Check that the server and Zoom are using the same app version.';
+                    return;
+                }
 
                 const access = await response.json();
                 canSendInvitations = !config.unsupportedApis?.includes('sendAppInvitationToAllParticipants');
@@ -604,11 +650,17 @@
                     return;
                 }
 
-                await getPurchaseSession(sessionId);
                 authStatus.textContent = 'Open the host’s Zoom invitation to join for free. To start your own lobby, get hosting access.';
-                zoomLoginBtn.textContent = currentUser ? 'GET HOSTING ACCESS' : 'SIGN IN TO HOST';
-                zoomLoginBtn.onclick = currentUser ? initiatePayment : loginWithZoom;
-                zoomLoginBtn.style.display = 'block';
+                if (access.signedIn) {
+                    showPurchaseButton(sessionId);
+                } else if (config.unsupportedApis?.some(api => api === 'authorize' || api === 'onAuthorized')) {
+                    authStatus.textContent = 'Zoom sign-in is unavailable. Update Zoom and reopen the app.';
+                } else {
+                    zoomSdk.onAuthorized(finishZoomSignIn);
+                    zoomLoginBtn.textContent = 'SIGN IN TO HOST';
+                    zoomLoginBtn.onclick = loginWithZoom;
+                    zoomLoginBtn.style.display = 'block';
+                }
             } catch {
                 // The SDK is unavailable in a regular browser.
             }

@@ -7,6 +7,7 @@ const Database = require('better-sqlite3');
 const stripe = require('stripe')(process.env.STRIPE_API_SECRET);
 const crypto = require('crypto');
 const { readZoomMeeting, validId } = require('./zoom-meeting');
+const { createZoomClientAuth, getZoomProfile } = require('./zoom-client-auth');
 require('dotenv').config();
 
 // Session management functions
@@ -925,16 +926,80 @@ class GameState {
 
 // Zoom OAuth Configuration
 const ZOOM_CONFIG = {
-    clientId: process.env.ZOOM_CLIENT_ID || 'YOUR_CLIENT_ID_HERE',
-    clientSecret: process.env.ZOOM_CLIENT_SECRET || 'YOUR_CLIENT_SECRET_HERE',
+    clientId: process.env.ZOOM_CLIENT_ID,
+    clientSecret: process.env.ZOOM_CLIENT_SECRET,
+    homeUrl: 'https://tron-game-zoom.fly.dev/',
     redirectUri: 'https://tron-game-zoom.fly.dev/auth/zoom/callback',
     authUrl: 'https://zoom.us/oauth/authorize',
     tokenUrl: 'https://zoom.us/oauth/token'
 };
+const zoomEnvironments = [
+    ZOOM_CONFIG,
+    {
+        ...ZOOM_CONFIG,
+        clientId: process.env.ZOOM_PRODUCTION_CLIENT_ID,
+        clientSecret: process.env.ZOOM_PRODUCTION_CLIENT_SECRET
+    }
+].filter(config => config.clientId && config.clientSecret);
+const zoomClientAuth = createZoomClientAuth();
+
+function verifyZoomLaunch(token) {
+    for (const config of zoomEnvironments) {
+        const meeting = readZoomMeeting(token, config);
+        if (meeting) return { meeting, config };
+    }
+    return null;
+}
+
+async function handleZoomClientAuth(req, res, pathname) {
+    const send = (status, data) => {
+        res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify(data));
+    };
+    if (req.method !== 'POST') {
+        res.setHeader('Allow', 'POST');
+        return send(405, { error: 'Method not allowed.' });
+    }
+    const launch = verifyZoomLaunch(req.headers.authorization?.match(/^ZoomApp ([^ ]+)$/)?.[1]);
+    if (!launch) return send(403, { error: 'Reopen the game inside your Zoom meeting.' });
+    const { meeting, config } = launch;
+    if (pathname === '/auth/client/start') {
+        const challenge = zoomClientAuth.begin(meeting, config);
+        return challenge ? send(200, challenge) : send(429, { error: 'Try signing in again in a minute.' });
+    }
+
+    try {
+        let body = '';
+        for await (const chunk of req) {
+            body += chunk;
+            if (body.length > 8192) return send(413, { error: 'Sign-in response is too large.' });
+        }
+        const { code, state, redirectUri } = JSON.parse(body);
+        if (typeof code !== 'string' || !code || typeof state !== 'string') {
+            return send(400, { error: 'Zoom did not return a sign-in code.' });
+        }
+        const verifier = zoomClientAuth.consume(state, meeting, config);
+        if (!verifier) return send(403, { error: 'This sign-in request expired. Try again.' });
+
+        const profile = await getZoomProfile(config, code, verifier, redirectUri);
+        if (profile.id !== meeting.userId || !profile.email) {
+            return send(403, { error: 'The signed-in account did not match the Zoom meeting.' });
+        }
+        const name = [profile.first_name, profile.last_name].filter(Boolean).join(' ');
+        const sessionId = createSession(profile.id, profile.email, name);
+        return send(200, { sessionId, user: { id: profile.id } });
+    } catch {
+        return send(502, { error: 'Zoom sign-in could not finish. Try again.' });
+    }
+}
 
 // OAuth endpoints
 function handleOAuthRoutes(req, res) {
     const url = new URL(req.url, `http://${req.headers.host}`);
+    if (url.pathname === '/auth/client/start' || url.pathname === '/auth/client/finish') {
+        void handleZoomClientAuth(req, res, url.pathname);
+        return true;
+    }
     console.log('OAuth handler called for:', url.pathname);
     
     // Start OAuth flow
@@ -942,7 +1007,7 @@ function handleOAuthRoutes(req, res) {
         console.log('OAuth request received');
         console.log('Client ID:', ZOOM_CONFIG.clientId);
         
-        if (ZOOM_CONFIG.clientId === 'YOUR_CLIENT_ID_HERE') {
+        if (!ZOOM_CONFIG.clientId || !ZOOM_CONFIG.clientSecret) {
             res.writeHead(500, { 'Content-Type': 'text/html' });
             res.end('<h1>OAuth not configured - Client ID not set</h1>');
             return true;
@@ -1158,22 +1223,17 @@ function handleOAuthRoutes(req, res) {
             return true;
         }
         
-        console.log('Payment session request received');
-        console.log('Stripe configured:', !!stripe);
-        console.log('Stripe secret key configured:', !!process.env.STRIPE_API_SECRET);
-        
-        let body = '';
-        req.on('data', chunk => body += chunk);
+        const sessionId = req.headers.authorization?.match(/^Bearer ([a-f0-9]{64})$/i)?.[1];
+        const buyer = sessionId ? validateSession(sessionId) : null;
+        if (!buyer) {
+            res.writeHead(401, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Sign in to Zoom again before opening checkout.' }));
+            return true;
+        }
+
+        req.resume();
         req.on('end', async () => {
             try {
-                const { zoomUserId } = JSON.parse(body); // Only need zoomUserId
-                console.log('Payment session creation started');
-                
-                // Look up user data from our database (not client)
-                const userStmt = db.prepare('SELECT user_email FROM user_sessions WHERE zoom_user_id = ? ORDER BY created_at DESC LIMIT 1');
-                const userRecord = userStmt.get(zoomUserId);
-                const userEmail = userRecord ? userRecord.user_email : null;
-                
                 if (!stripe) {
                     console.error('Stripe not initialized - missing STRIPE_API_SECRET');
                     res.writeHead(500, { 'Content-Type': 'application/json' });
@@ -1194,11 +1254,11 @@ function handleOAuthRoutes(req, res) {
                     }],
                     success_url: `https://tron-game-zoom.fly.dev/payment-success?session_id={CHECKOUT_SESSION_ID}`,
                     cancel_url: `https://tron-game-zoom.fly.dev/payment-cancelled`,
-                    customer_email: userEmail,
+                    customer_email: buyer.user_email,
                     discounts: [], // Allow promo codes
                     allow_promotion_codes: true, // Enable promo code field
                     tax_id_collection: { enabled: true }, // Show tax breakdown - Canadian digital goods tax ID
-                    metadata: { zoom_user_id: zoomUserId } // Store user ID for payment verification
+                    metadata: { zoom_user_id: buyer.zoom_user_id } // Store user ID for payment verification
                 });
                 
                 console.log('Stripe session created:', session.id);
@@ -1391,20 +1451,24 @@ const httpServer = http.createServer((req, res) => {
     const parsedUrl = new URL(req.url, `http://${req.headers.host}`);
     if (parsedUrl.pathname === '/api/lobby-access' && req.method === 'GET') {
         const authorization = req.headers.authorization || '';
-        const meeting = readZoomMeeting(authorization.match(/^ZoomApp ([^ ]+)$/)?.[1], ZOOM_CONFIG);
+        const meeting = verifyZoomLaunch(authorization.match(/^ZoomApp ([^ ]+)$/)?.[1])?.meeting;
         res.setHeader('Cache-Control', 'no-store');
         res.setHeader('Content-Type', 'application/json');
         if (!meeting) {
             res.writeHead(403);
-            res.end(JSON.stringify({ error: 'Open the game from Apps inside a Zoom meeting.' }));
+            res.end(JSON.stringify({ error: 'This Zoom launch could not be verified. Reopen the game from Apps inside the meeting.' }));
             return;
         }
 
         const room = activeRooms.get(meeting.meetingId);
+        const sessionId = req.headers['x-game-session'];
+        const session = typeof sessionId === 'string' && /^[a-f0-9]{64}$/i.test(sessionId)
+            ? validateSession(sessionId) : null;
         res.end(JSON.stringify({
             canHost: Boolean(paidHost.get(meeting.userId)),
             invited: Boolean(meeting.invitationId),
-            canRejoin: Boolean(room?.playerIdsByUser.has(meeting.userId))
+            canRejoin: Boolean(room?.playerIdsByUser.has(meeting.userId)),
+            signedIn: session?.zoom_user_id === meeting.userId
         }));
         return;
     }
@@ -1442,7 +1506,7 @@ const httpServer = http.createServer((req, res) => {
         }
         const contextHeader = req.headers['x-zoom-app-context'];
         const meetingLaunch = filename === 'index.html' &&
-            readZoomMeeting(contextHeader, ZOOM_CONFIG)?.invitationId ? contextHeader : '';
+            verifyZoomLaunch(contextHeader)?.meeting.invitationId ? contextHeader : '';
         if (filename === 'index.html') res.setHeader('Cache-Control', 'no-store');
         const body = contentType.startsWith('text/html') ? serveHtml(res, content, parsedUrl.host, meetingLaunch) : content;
         res.writeHead(200, { 'Content-Type': contentType });
@@ -1610,7 +1674,7 @@ function rejectJoin(ws, reason, retry = false) {
 
 function joinZoomLobby(ws, data) {
     if (ws.roomId) return;
-    const meeting = readZoomMeeting(data.context, ZOOM_CONFIG);
+    const meeting = verifyZoomLaunch(data.context)?.meeting;
     if (!meeting) return rejectJoin(ws, 'Open the game from Apps inside a Zoom meeting.');
 
     let room = activeRooms.get(meeting.meetingId);
