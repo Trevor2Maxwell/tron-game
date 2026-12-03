@@ -613,6 +613,7 @@
         const joinGameBtn = document.getElementById('joinGameBtn');
         const setupStatus = document.getElementById('setupStatus');
         const lobbyStatus = document.getElementById('lobbyStatus');
+        const audioControls = document.getElementById('audioControls');
         const roundCountdown = document.getElementById('roundCountdown');
         const countdownSeconds = document.getElementById('countdownSeconds');
         const copyLobbyLinkBtn = document.getElementById('copyLobbyLinkBtn');
@@ -793,8 +794,6 @@
             document.getElementById('welcomeScreen').classList.remove('active');
             browserJoinScreen.classList.remove('active');
             document.getElementById('gameScreen').classList.add('active');
-            // Show audio controls
-            document.getElementById('audioControls').classList.add('visible');
             console.log('Game screen activated');
         }
 
@@ -1029,7 +1028,7 @@
             readyBtn.hidden = true;
             const actions = document.getElementById('hostLobbyActions');
             actions.hidden = false;
-            actions.prepend(document.getElementById('audioControls'));
+            actions.prepend(audioControls);
             lobbyPlayerLimit.value = data.numPlayers;
             const playLink = new URL('/', window.location.origin);
             playLink.hash = new URLSearchParams({ play: data.playToken }).toString();
@@ -1107,10 +1106,10 @@
 
                     switchToGameScreen();
                     showGameSection('lobby');
+                    audioControls.classList.toggle('visible', !playWindow);
                     if (playWindow) {
                         document.body.classList.add('host-play-window');
                         readyBtn.hidden = true;
-                        document.getElementById('audioControls').classList.remove('visible');
                         document.getElementById('lobbyPlayers').textContent = 'Waiting for the host to start the game in Zoom.';
                         fullScreenBtn.hidden = !document.fullscreenEnabled;
                     }
