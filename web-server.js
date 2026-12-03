@@ -1467,7 +1467,7 @@ const httpServer = http.createServer((req, res) => {
         res.end(JSON.stringify({
             canHost: Boolean(paidHost.get(meeting.userId)),
             invited: Boolean(meeting.invitationId),
-            canRejoin: Boolean(room?.playerIdsByUser.has(meeting.userId)),
+            canRejoin: Boolean(room?.playerIdsByIdentity.has(`zoom:${meeting.userId}`)),
             signedIn: session?.zoom_user_id === meeting.userId
         }));
         return;
@@ -1517,13 +1517,15 @@ const httpServer = http.createServer((req, res) => {
 const wss = new WebSocket.Server({ server: httpServer, path: '/ws', maxPayload: 16 * 1024 });
 
 class GameRoom {
-    constructor() {
+    constructor(id) {
+        this.id = id;
         this.gameState = null;
         this.clients = {}; // playerId -> ws
         this.lobbyReady = {}; // playerId -> boolean
-        this.playerIdsByUser = new Map(); // Verified Zoom user ID -> playerId
+        this.playerIdsByIdentity = new Map();
         this.nextPlayerNumber = 0;
         this.invitationIds = new Map();
+        this.browserInviteToken = crypto.randomBytes(24).toString('base64url');
         this.numPlayers = 2;
         this.gameMode = 'time';
         this.timeLimit = 300;
@@ -1577,6 +1579,7 @@ class GameRoom {
                     clearInterval(this.gameInterval);
                     this.gameInterval = null;
                     this.gameState = null;
+                    browserInvites.delete(this.browserInviteToken);
                 }
             }, 1000 / 15);
         }
@@ -1666,6 +1669,13 @@ class GameRoom {
 }
 
 const activeRooms = new Map();
+const browserInvites = new Map();
+
+function closeRoom(room) {
+    clearInterval(room.gameInterval);
+    activeRooms.delete(room.id);
+    browserInvites.delete(room.browserInviteToken);
+}
 
 function rejectJoin(ws, reason, retry = false) {
     ws.send(JSON.stringify({ type: 'join_failed', reason, retry }));
@@ -1673,21 +1683,21 @@ function rejectJoin(ws, reason, retry = false) {
 }
 
 function joinZoomLobby(ws, data) {
-    if (ws.roomId) return;
     const meeting = verifyZoomLaunch(data.context)?.meeting;
     if (!meeting) return rejectJoin(ws, 'Open the game from Apps inside a Zoom meeting.');
 
     let room = activeRooms.get(meeting.meetingId);
-    const existingPlayer = room?.playerIdsByUser.get(meeting.userId);
+    const identity = `zoom:${meeting.userId}`;
     const creating = data.type === 'create_lobby' && !room;
     if (creating) {
         if (!paidHost.get(meeting.userId)) return rejectJoin(ws, 'You need hosting access to create a lobby.');
 
-        room = new GameRoom();
+        room = new GameRoom(meeting.meetingId);
         room.configure(data.settings || {});
         room.gameState = new GameState(room.numPlayers, room.gameMode, room.timeLimit, room.maxLives);
         activeRooms.set(meeting.meetingId, room);
-    } else if (!existingPlayer) {
+        browserInvites.set(room.browserInviteToken, room);
+    } else if (!room?.playerIdsByIdentity.has(identity)) {
         if (data.type === 'create_lobby') return rejectJoin(ws, 'There is already a lobby in this meeting.');
         if (!meeting.invitationId) return rejectJoin(ws, 'Open the game from the host’s Zoom invitation.');
         if (!room?.gameState || (room.invitationIds.get(meeting.invitationId) || 0) <= Date.now()) {
@@ -1696,27 +1706,49 @@ function joinZoomLobby(ws, data) {
         if (room.gameState.gameStarted) return rejectJoin(ws, 'The round has already started.');
     }
 
+    joinRoom(ws, room, data, { identity, creating });
+}
+
+function joinBrowserLobby(ws, data) {
+    const room = browserInvites.get(data.inviteToken);
+    if (!room?.gameState) return rejectJoin(ws, 'This lobby link has expired. Ask the host for a new one.');
+
+    const previousSession = data.guestSession;
+    const previousIdentity = `browser:${typeof previousSession === 'string' ? previousSession : ''}`;
+    const returningGuest = room.playerIdsByIdentity.has(previousIdentity);
+    if (room.gameState.gameStarted && !returningGuest) {
+        return rejectJoin(ws, 'The round has already started.');
+    }
+
+    const guestSession = returningGuest ? previousSession : crypto.randomBytes(24).toString('base64url');
+    joinRoom(ws, room, data, { identity: `browser:${guestSession}`, guestSession });
+}
+
+function joinRoom(ws, room, data, { identity, creating = false, guestSession }) {
     if (!room.gameState) return rejectJoin(ws, 'The round has ended. Ask the host to start a new lobby.');
 
+    const existingPlayer = room.playerIdsByIdentity.get(identity);
     const playerId = existingPlayer || `player_${room.nextPlayerNumber}`;
     if (!existingPlayer) {
         const enteredName = typeof data.name === 'string' ? data.name.trim().replace(/[<>]/g, '').slice(0, 15) : '';
         const name = enteredName || `Player ${room.nextPlayerNumber + 1}`;
         if (!room.gameState.addPlayer(playerId, name)) return rejectJoin(ws, 'The lobby is full.');
         room.nextPlayerNumber++;
-        room.playerIdsByUser.set(meeting.userId, playerId);
+        room.playerIdsByIdentity.set(identity, playerId);
         room.lobbyReady[playerId] = false;
     }
 
     const previousSocket = room.clients[playerId];
-    ws.roomId = meeting.meetingId;
-    ws.zoomUserId = meeting.userId;
+    ws.roomId = room.id;
+    ws.identity = identity;
     ws.playerId = playerId;
     room.clients[playerId] = ws;
     if (previousSocket) previousSocket.close();
 
     ws.send(JSON.stringify({
         type: 'join_success', playerId, isHost: playerId === 'player_0', created: creating,
+        inviteToken: playerId === 'player_0' ? room.browserInviteToken : undefined,
+        guestSession,
         numPlayers: room.numPlayers, gameMode: room.gameMode,
         timeLimit: room.timeLimit, maxLives: room.maxLives
     }));
@@ -1737,7 +1769,11 @@ wss.on('connection', (ws) => {
         if (!data || typeof data !== 'object') return;
 
         if (data.type === 'create_lobby' || data.type === 'join_lobby') {
-            joinZoomLobby(ws, data);
+            if (!ws.roomId) joinZoomLobby(ws, data);
+            return;
+        }
+        if (data.type === 'join_browser_lobby') {
+            if (!ws.roomId) joinBrowserLobby(ws, data);
             return;
         }
         if (data.type === 'join') {
@@ -1798,18 +1834,16 @@ wss.on('connection', (ws) => {
             if (room.gameState && room.gameState.gameStarted) {
                 delete room.clients[ws.playerId];
                 if (Object.keys(room.clients).length === 0) {
-                    clearInterval(room.gameInterval);
-                    activeRooms.delete(ws.roomId);
+                    closeRoom(room);
                 }
             } else {
                 delete room.clients[ws.playerId];
                 delete room.lobbyReady[ws.playerId];
-                room.playerIdsByUser.delete(ws.zoomUserId);
+                room.playerIdsByIdentity.delete(ws.identity);
                 if (room.gameState) room.gameState.removePlayer(ws.playerId);
                 
                 if (wasHost) {
-                    if (room.gameInterval) clearInterval(room.gameInterval);
-                    activeRooms.delete(ws.roomId);
+                    closeRoom(room);
                     Object.values(room.clients).forEach(client => {
                         if (client.readyState === 1) {
                             client.send(JSON.stringify({ type: 'host_disconnected' }));
@@ -1818,6 +1852,7 @@ wss.on('connection', (ws) => {
                     });
                 } else {
                     room.broadcastLobbyUpdate();
+                    if (Object.keys(room.clients).length === 0) closeRoom(room);
                 }
             }
         }

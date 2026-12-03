@@ -419,6 +419,20 @@
         </div>
     </div>
 
+    <div id="browserJoinScreen" class="screen">
+        <div class="welcome-container">
+            <h1 class="game-title">TRON LIGHT CYCLES</h1>
+            <form id="browserJoinForm">
+                <div class="input-group">
+                    <label for="guestName">Display name</label>
+                    <input type="text" id="guestName" maxlength="15" required>
+                </div>
+                <button id="browserJoinBtn" type="submit">JOIN LOBBY</button>
+                <p id="browserJoinStatus" role="status"></p>
+            </form>
+        </div>
+    </div>
+
     <!-- ===== GAME SCREEN (Original working game) ===== -->
     <div id="gameScreen" class="screen">
         <div id="container">
@@ -471,6 +485,11 @@
                 <div class="info-text" id="lobbyMode">Mode: TIME</div>
                 <button id="readyBtn">READY</button>
                 <button id="inviteAgainBtn" hidden>INVITE AGAIN</button>
+                <button id="copyLobbyLinkBtn" hidden>COPY LOBBY LINK</button>
+                <div id="lobbyLinkFallback" class="input-group" hidden>
+                    <label for="lobbyLinkField">Lobby link</label>
+                    <input id="lobbyLinkField" type="text" readonly>
+                </div>
                 <p id="inviteStatus" role="status"></p>
             </div>
 
@@ -509,6 +528,14 @@
         const setupStatus = document.getElementById('setupStatus');
         const inviteStatus = document.getElementById('inviteStatus');
         const inviteAgainBtn = document.getElementById('inviteAgainBtn');
+        const copyLobbyLinkBtn = document.getElementById('copyLobbyLinkBtn');
+        const lobbyLinkField = document.getElementById('lobbyLinkField');
+        const lobbyLinkFallback = document.getElementById('lobbyLinkFallback');
+        const browserJoinScreen = document.getElementById('browserJoinScreen');
+        const browserJoinBtn = document.getElementById('browserJoinBtn');
+        const browserJoinStatus = document.getElementById('browserJoinStatus');
+        const browserInvite = new URLSearchParams(window.location.hash.slice(1)).get('join');
+        const guestSessionKey = `tronGuest:${browserInvite}`;
 
         function showPurchaseButton(sessionId) {
             purchaseSessionId = sessionId;
@@ -641,12 +668,12 @@
                 canSendInvitations = !config.unsupportedApis?.includes('sendAppInvitationToAllParticipants');
                 if (access.invited || access.canRejoin) {
                     authStatus.textContent = 'Joining the lobby…';
-                    connectToGame('join_lobby', context);
+                    connectToGame('join_lobby', { context });
                     return;
                 }
                 if (access.canHost) {
-                    if (canSendInvitations) switchToGameScreen();
-                    else authStatus.textContent = 'Zoom invitations are unavailable. Reopen the game in an updated Zoom desktop app.';
+                    if (!canSendInvitations) joinGameBtn.textContent = 'CREATE LOBBY';
+                    switchToGameScreen();
                     return;
                 }
 
@@ -669,6 +696,7 @@
         function switchToGameScreen() {
             // Hide welcome screen, show game screen
             document.getElementById('welcomeScreen').classList.remove('active');
+            browserJoinScreen.classList.remove('active');
             document.getElementById('gameScreen').classList.add('active');
             // Show audio controls
             document.getElementById('audioControls').classList.add('visible');
@@ -829,7 +857,7 @@
             setupStatus.textContent = 'Creating your lobby…';
             try {
                 const { context } = await zoomSdk.getAppContext();
-                connectToGame('create_lobby', context);
+                connectToGame('create_lobby', { context });
             } catch {
                 setupStatus.textContent = 'Open the game from Apps inside a Zoom meeting and try again.';
                 joinGameBtn.disabled = false;
@@ -846,12 +874,40 @@
                 if (!invitationUUID || socket.readyState !== WebSocket.OPEN) throw new Error('Invitation unavailable');
                 socket.send(JSON.stringify({ type: 'register_invitation', invitationId: invitationUUID }));
             } catch {
-                inviteStatus.textContent = 'Zoom could not send the invitation. Try Invite again.';
+                inviteStatus.textContent = 'Zoom could not send the invitation. Try Invite again or copy the lobby link.';
                 inviteAgainBtn.disabled = false;
             }
         }
 
-        function connectToGame(action, context, retries = 0) {
+        function joinFromBrowser(event) {
+            event.preventDefault();
+            const name = document.getElementById('guestName').value.trim();
+            if (!name) {
+                browserJoinStatus.textContent = 'Enter your display name to join.';
+                return;
+            }
+            if (browserJoinBtn.disabled) return;
+
+            let guestSession;
+            try { guestSession = sessionStorage.getItem(guestSessionKey); } catch { /* Storage is optional. */ }
+            browserJoinBtn.disabled = true;
+            browserJoinStatus.textContent = 'Joining the lobby…';
+            connectToGame('join_browser_lobby', { inviteToken: browserInvite, guestSession, name });
+        }
+
+        async function copyLobbyLink() {
+            try {
+                await navigator.clipboard.writeText(lobbyLinkField.value);
+                inviteStatus.textContent = 'Lobby link copied. Paste it into the meeting chat.';
+            } catch {
+                lobbyLinkFallback.hidden = false;
+                lobbyLinkField.focus();
+                lobbyLinkField.select();
+                inviteStatus.textContent = 'Copy the selected link and paste it into the meeting chat.';
+            }
+        }
+
+        function connectToGame(action, credentials, retries = 0) {
             const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
             const wsHost = window.location.hostname;
             const wsPort = window.location.port ? `:${window.location.port}` : '';
@@ -859,7 +915,8 @@
             ws = socket;
             let joined = false;
             let joinRejected = false;
-            const messageArea = action === 'create_lobby' ? setupStatus : authStatus;
+            const browserGuest = action === 'join_browser_lobby';
+            const messageArea = browserGuest ? browserJoinStatus : action === 'create_lobby' ? setupStatus : authStatus;
 
             socket.onopen = () => {
                 const numPlayers = parseInt(document.getElementById('numPlayers').value);
@@ -870,8 +927,8 @@
                 socket.send(JSON.stringify({
                     type: action,
                     name: document.getElementById('playerName').value.trim(),
-                    context,
-                    settings: { numPlayers, gameMode, timeLimit, maxLives }
+                    settings: { numPlayers, gameMode, timeLimit, maxLives },
+                    ...credentials
                 }));
             };
 
@@ -895,6 +952,16 @@
                     isHost = data.isHost;
                     console.log('Joined as:', playerId, isHost ? '(HOST)' : '');
 
+                    if (browserGuest && data.guestSession) {
+                        try { sessionStorage.setItem(guestSessionKey, data.guestSession); } catch { /* Storage is optional. */ }
+                    }
+                    if (isHost && data.inviteToken) {
+                        const link = new URL('/', window.location.origin);
+                        link.hash = new URLSearchParams({ join: data.inviteToken }).toString();
+                        lobbyLinkField.value = link.href;
+                        copyLobbyLinkBtn.hidden = false;
+                    }
+
                     if (!isHost) {
                         document.getElementById('numPlayers').value = data.numPlayers;
                         document.getElementById('gameMode').value = data.gameMode;
@@ -914,10 +981,11 @@
                 } else if (data.type === 'join_failed') {
                     joinRejected = true;
                     if (data.retry && retries < 4) {
-                        setTimeout(() => connectToGame(action, context, retries + 1), 400);
+                        setTimeout(() => connectToGame(action, credentials, retries + 1), 400);
                     } else {
                         messageArea.textContent = data.reason;
                         joinGameBtn.disabled = false;
+                        browserJoinBtn.disabled = false;
                     }
                 } else if (data.type === 'invitation_registered') {
                     inviteStatus.textContent = 'Invitation sent. Waiting for players to join.';
@@ -971,10 +1039,12 @@
                 if (!joined) {
                     messageArea.textContent = 'Could not connect to the game. Try opening it again.';
                     joinGameBtn.disabled = false;
+                    browserJoinBtn.disabled = false;
                 } else {
                     inviteStatus.textContent = 'You were disconnected. Reopen the game to reconnect.';
                     document.getElementById('readyBtn').disabled = true;
                     inviteAgainBtn.disabled = true;
+                    copyLobbyLinkBtn.disabled = true;
                 }
             };
 
@@ -1351,9 +1421,16 @@
         document.getElementById('volumeSlider').addEventListener('input', event => updateVolume(event.target.value));
         joinGameBtn.addEventListener('click', createLobby);
         inviteAgainBtn.addEventListener('click', inviteMeeting);
+        copyLobbyLinkBtn.addEventListener('click', copyLobbyLink);
+        document.getElementById('browserJoinForm').addEventListener('submit', joinFromBrowser);
         document.getElementById('readyBtn').addEventListener('click', sendReady);
         document.getElementById('playAgainBtn').addEventListener('click', () => location.reload());
-        openZoomGame();
+        if (browserInvite) {
+            document.getElementById('welcomeScreen').classList.remove('active');
+            browserJoinScreen.classList.add('active');
+        } else {
+            openZoomGame();
+        }
     </script>
 </body>
 </html>
