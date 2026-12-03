@@ -6,6 +6,7 @@ const msgpack = require('msgpack-lite');
 const Database = require('better-sqlite3');
 const stripe = require('stripe')(process.env.STRIPE_API_SECRET);
 const crypto = require('crypto');
+const { readZoomMeeting, validId } = require('./zoom-meeting');
 require('dotenv').config();
 
 // Session management functions
@@ -65,6 +66,8 @@ db.exec(`
     created_at TEXT DEFAULT CURRENT_TIMESTAMP
   );
 `);
+
+const paidHost = db.prepare('SELECT 1 FROM paid_hosts WHERE zoom_user_id = ?');
 
 // Efficient comparison functions - avoid expensive JSON.stringify
 function arrayEquals(a, b) {
@@ -1043,8 +1046,7 @@ function handleOAuthRoutes(req, res) {
                                 stmt.run(user.id, tokens.access_token, tokens.refresh_token, Date.now() + (tokens.expires_in * 1000));
                                 
                                 // Check if user has paid
-                                const paidStmt = db.prepare('SELECT 1 FROM paid_hosts WHERE zoom_user_id = ?');
-                                const hasPaid = paidStmt.get(user.id) !== undefined;
+                                const hasPaid = Boolean(paidHost.get(user.id));
                                 
                                 // DEBUG: Log authentication status only (no personal data)
                                 console.log('=== USER AUTHENTICATED ===');
@@ -1098,9 +1100,7 @@ function handleOAuthRoutes(req, res) {
             const session = validateSession(sessionId);
             if (session) {
                 // Check if user has paid
-                const paidStmt = db.prepare('SELECT zoom_user_id FROM paid_hosts WHERE zoom_user_id = ?');
-                const paidRecord = paidStmt.get(session.zoom_user_id);
-                const hasPaid = !!paidRecord;
+                const hasPaid = Boolean(paidHost.get(session.zoom_user_id));
                 
                 res.writeHead(200, { 'Content-Type': 'application/json' });
                 res.end(JSON.stringify({ 
@@ -1357,7 +1357,7 @@ const publicFiles = new Map([
     ['Crashing.mp3', 'audio/mpeg']
 ]);
 
-function serveHtml(res, content, host) {
+function serveHtml(res, content, host, meetingLaunch) {
     const nonce = crypto.randomBytes(18).toString('base64');
     const connectSources = ["'self'", 'https://api.stripe.com', 'https://r.stripe.com'];
     if (/^[a-z0-9.\-:[\]]+$/i.test(host)) {
@@ -1373,7 +1373,9 @@ function serveHtml(res, content, host) {
         "frame-src https://js.stripe.com https://hooks.stripe.com",
         `connect-src ${connectSources.join(' ')}`
     ].join('; '));
-    return content.toString('utf8').replace('<script nonce="{{CSP_NONCE}}">', `<script nonce="${nonce}">`);
+    return content.toString('utf8')
+        .replace('<script nonce="{{CSP_NONCE}}">', `<script nonce="${nonce}">`)
+        .replace('name="zoom-invite-context" content=""', `name="zoom-invite-context" content="${meetingLaunch}"`);
 }
 
 const httpServer = http.createServer((req, res) => {
@@ -1387,6 +1389,26 @@ const httpServer = http.createServer((req, res) => {
     }
     
     const parsedUrl = new URL(req.url, `http://${req.headers.host}`);
+    if (parsedUrl.pathname === '/api/lobby-access' && req.method === 'GET') {
+        const authorization = req.headers.authorization || '';
+        const meeting = readZoomMeeting(authorization.match(/^ZoomApp ([^ ]+)$/)?.[1], ZOOM_CONFIG);
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('Content-Type', 'application/json');
+        if (!meeting) {
+            res.writeHead(403);
+            res.end(JSON.stringify({ error: 'Open the game from Apps inside a Zoom meeting.' }));
+            return;
+        }
+
+        const room = activeRooms.get(meeting.meetingId);
+        res.end(JSON.stringify({
+            canHost: Boolean(paidHost.get(meeting.userId)),
+            invited: Boolean(meeting.invitationId),
+            canRejoin: Boolean(room?.playerIdsByUser.has(meeting.userId))
+        }));
+        return;
+    }
+
     let filename;
     try {
         filename = parsedUrl.pathname === '/' ? 'index.html' : decodeURIComponent(parsedUrl.pathname.slice(1));
@@ -1418,21 +1440,26 @@ const httpServer = http.createServer((req, res) => {
             }
             return;
         }
-        const body = contentType.startsWith('text/html') ? serveHtml(res, content, parsedUrl.host) : content;
+        const contextHeader = req.headers['x-zoom-app-context'];
+        const meetingLaunch = filename === 'index.html' &&
+            readZoomMeeting(contextHeader, ZOOM_CONFIG)?.invitationId ? contextHeader : '';
+        if (filename === 'index.html') res.setHeader('Cache-Control', 'no-store');
+        const body = contentType.startsWith('text/html') ? serveHtml(res, content, parsedUrl.host, meetingLaunch) : content;
         res.writeHead(200, { 'Content-Type': contentType });
         res.end(req.method === 'HEAD' ? undefined : body);
     });
 });
 
-const wss = new WebSocket.Server({ server: httpServer, path: '/ws' });
+const wss = new WebSocket.Server({ server: httpServer, path: '/ws', maxPayload: 16 * 1024 });
 
 class GameRoom {
-    constructor(roomId) {
-        this.roomId = roomId;
+    constructor() {
         this.gameState = null;
         this.clients = {}; // playerId -> ws
         this.lobbyReady = {}; // playerId -> boolean
-        this.playerSessions = {}; // sessionId -> playerId
+        this.playerIdsByUser = new Map(); // Verified Zoom user ID -> playerId
+        this.nextPlayerNumber = 0;
+        this.invitationIds = new Map();
         this.numPlayers = 2;
         this.gameMode = 'time';
         this.timeLimit = 300;
@@ -1483,7 +1510,6 @@ class GameRoom {
                 });
 
                 if (this.gameState.gameOver) {
-                    console.log(`[Room ${this.roomId}] Game over! Winner: ${this.gameState.winner ? this.gameState.winner.name : 'None'}`);
                     clearInterval(this.gameInterval);
                     this.gameInterval = null;
                     this.gameState = null;
@@ -1577,12 +1603,64 @@ class GameRoom {
 
 const activeRooms = new Map();
 
-function getRoom(roomId) {
-    if (!activeRooms.has(roomId)) {
-        activeRooms.set(roomId, new GameRoom(roomId));
-        console.log(`[SERVER] Created new room: ${roomId}`);
+function rejectJoin(ws, reason, retry = false) {
+    ws.send(JSON.stringify({ type: 'join_failed', reason, retry }));
+    ws.close();
+}
+
+function joinZoomLobby(ws, data) {
+    if (ws.roomId) return;
+    const meeting = readZoomMeeting(data.context, ZOOM_CONFIG);
+    if (!meeting) return rejectJoin(ws, 'Open the game from Apps inside a Zoom meeting.');
+
+    let room = activeRooms.get(meeting.meetingId);
+    const existingPlayer = room?.playerIdsByUser.get(meeting.userId);
+    const creating = data.type === 'create_lobby' && !room;
+    if (creating) {
+        if (!paidHost.get(meeting.userId)) return rejectJoin(ws, 'You need hosting access to create a lobby.');
+
+        room = new GameRoom();
+        room.configure(data.settings || {});
+        room.gameState = new GameState(room.numPlayers, room.gameMode, room.timeLimit, room.maxLives);
+        activeRooms.set(meeting.meetingId, room);
+    } else if (!existingPlayer) {
+        if (data.type === 'create_lobby') return rejectJoin(ws, 'There is already a lobby in this meeting.');
+        if (!meeting.invitationId) return rejectJoin(ws, 'Open the game from the host’s Zoom invitation.');
+        if (!room?.gameState || (room.invitationIds.get(meeting.invitationId) || 0) <= Date.now()) {
+            return rejectJoin(ws, 'This invitation is unavailable. Ask the host to invite you again.', true);
+        }
+        if (room.gameState.gameStarted) return rejectJoin(ws, 'The round has already started.');
     }
-    return activeRooms.get(roomId);
+
+    if (!room.gameState) return rejectJoin(ws, 'The round has ended. Ask the host to start a new lobby.');
+
+    const playerId = existingPlayer || `player_${room.nextPlayerNumber}`;
+    if (!existingPlayer) {
+        const enteredName = typeof data.name === 'string' ? data.name.trim().replace(/[<>]/g, '').slice(0, 15) : '';
+        const name = enteredName || `Player ${room.nextPlayerNumber + 1}`;
+        if (!room.gameState.addPlayer(playerId, name)) return rejectJoin(ws, 'The lobby is full.');
+        room.nextPlayerNumber++;
+        room.playerIdsByUser.set(meeting.userId, playerId);
+        room.lobbyReady[playerId] = false;
+    }
+
+    const previousSocket = room.clients[playerId];
+    ws.roomId = meeting.meetingId;
+    ws.zoomUserId = meeting.userId;
+    ws.playerId = playerId;
+    room.clients[playerId] = ws;
+    if (previousSocket) previousSocket.close();
+
+    ws.send(JSON.stringify({
+        type: 'join_success', playerId, isHost: playerId === 'player_0', created: creating,
+        numPlayers: room.numPlayers, gameMode: room.gameMode,
+        timeLimit: room.timeLimit, maxLives: room.maxLives
+    }));
+    if (room.gameState.gameStarted) {
+        ws.send(JSON.stringify({ type: 'game_update', state: room.gameState.toJSON() }));
+    } else {
+        room.broadcastLobbyUpdate();
+    }
 }
 
 wss.on('connection', (ws) => {
@@ -1594,65 +1672,32 @@ wss.on('connection', (ws) => {
         try { data = JSON.parse(message); } catch (e) { return; }
         if (!data || typeof data !== 'object') return;
 
+        if (data.type === 'create_lobby' || data.type === 'join_lobby') {
+            joinZoomLobby(ws, data);
+            return;
+        }
         if (data.type === 'join') {
-            const roomId = data.roomId || 'dev_room';
-            const sessionId = data.sessionId || null;
-            ws.roomId = roomId;
-            const room = getRoom(roomId);
+            return rejectJoin(ws, 'Refresh the game and open it from Apps inside a Zoom meeting.');
+        }
 
-            if (sessionId && room.playerSessions[sessionId]) {
-                const oldPlayerId = room.playerSessions[sessionId];
-                if (room.clients[oldPlayerId] && room.clients[oldPlayerId] !== ws) {
-                    room.clients[oldPlayerId].close();
-                }
-                
-                room.clients[oldPlayerId] = ws;
-                ws.playerId = oldPlayerId;
-                
-                const isHost = oldPlayerId === 'player_0';
-                
-                if (room.gameState && room.gameState.gameStarted) {
-                    ws.send(JSON.stringify({ type: 'reconnected', isHost: isHost, playerId: oldPlayerId }));
-                    console.log(`[SERVER] Player ${oldPlayerId} seamlessly reconnected to room ${roomId}`);
-                    return;
-                }
+        const room = activeRooms.get(ws.roomId);
+        if (room?.clients[ws.playerId] !== ws) return;
+
+        if (data.type === 'register_invitation') {
+            if (ws.playerId !== 'player_0' || !room.gameState || room.gameState.gameStarted ||
+                !validId(data.invitationId)) {
+                ws.send(JSON.stringify({ type: 'invitation_failed' }));
+                return;
             }
-
-            const sanitizedName = String(data.name || 'Player').substring(0, 15).replace(/[<>]/g, '');
-            if (!room.gameState) {
-                if (data.settings && typeof data.settings === 'object') {
-                    room.configure(data.settings);
-                }
-                room.gameState = new GameState(room.numPlayers, room.gameMode, room.timeLimit, room.maxLives);
+            const now = Date.now();
+            for (const [id, expiresAt] of room.invitationIds) {
+                if (expiresAt <= now) room.invitationIds.delete(id);
             }
-            
-            if (!ws.playerId) {
-                const playerId = `player_${Object.keys(room.gameState.cycles).length}`;
-                if (room.gameState.addPlayer(playerId, sanitizedName)) {
-                    room.clients[playerId] = ws;
-                    ws.playerId = playerId;
-                    room.lobbyReady[playerId] = false;
-                    
-                    if (sessionId) room.playerSessions[sessionId] = playerId;
-                } else {
-                    ws.send(JSON.stringify({ type: 'join_failed', reason: 'Game full' }));
-                    ws.close();
-                    return;
-                }
-            }
-
-            const isHost = ws.playerId === 'player_0';
-            ws.send(JSON.stringify({
-                type: 'join_success', playerId: ws.playerId, isHost: isHost,
-                numPlayers: room.numPlayers, gameMode: room.gameMode,
-                timeLimit: room.timeLimit, maxLives: room.maxLives
-            }));
-
-            room.broadcastLobbyUpdate();
-            
+            if (room.invitationIds.size >= 20) room.invitationIds.delete(room.invitationIds.keys().next().value);
+            room.invitationIds.set(data.invitationId, now + 5 * 60 * 1000);
+            ws.send(JSON.stringify({ type: 'invitation_registered' }));
         } else if (data.type === 'ready') {
-            if (!ws.roomId) return;
-            const room = getRoom(ws.roomId);
+            if (!room.gameState || room.gameState.gameStarted) return;
             room.lobbyReady[ws.playerId] = true;
             room.broadcastLobbyUpdate();
 
@@ -1660,8 +1705,6 @@ wss.on('connection', (ws) => {
                 room.startGame();
             }
         } else if (data.type === 'input') {
-            if (!ws.roomId) return;
-            const room = getRoom(ws.roomId);
             if (room.gameState && room.gameState.gameStarted && ws.playerId in room.gameState.cycles) {
                 const validDirections = ['UP', 'DOWN', 'LEFT', 'RIGHT'];
                 if (validDirections.includes(data.direction)) {
@@ -1669,44 +1712,35 @@ wss.on('connection', (ws) => {
                 }
             }
         } else if (data.type === 'disconnect_trail') {
-            if (!ws.roomId) return;
-            const room = getRoom(ws.roomId);
             if (room.gameState && room.gameState.gameStarted && ws.playerId in room.gameState.cycles) {
                 room.gameState.cycles[ws.playerId].disconnectTrail();
             }
         } else if (data.type === 'hold_disc') {
-            if (!ws.roomId) return;
-            const room = getRoom(ws.roomId);
             if (room.gameState && room.gameState.gameStarted && ws.playerId in room.gameState.cycles) {
                 room.gameState.cycles[ws.playerId].holdDisc();
             }
         } else if (data.type === 'release_disc') {
-            if (!ws.roomId) return;
-            const room = getRoom(ws.roomId);
             if (room.gameState && room.gameState.gameStarted && ws.playerId in room.gameState.cycles) {
                 room.gameState.cycles[ws.playerId].releaseDisc();
-            }
-        } else if (data.type === 'config') {
-            if (!ws.roomId || ws.playerId !== 'player_0') return;
-            const room = getRoom(ws.roomId);
-            
-            if (!room.gameState || Object.keys(room.gameState.cycles).length === 0) {
-                room.configure(data);
-                if (room.gameState) room.gameState = null;
             }
         }
     });
 
     ws.on('close', () => {
-        if (ws.roomId && ws.playerId) {
-            const room = getRoom(ws.roomId);
+        const room = activeRooms.get(ws.roomId);
+        if (room?.clients[ws.playerId] === ws) {
             const wasHost = ws.playerId === 'player_0';
             
             if (room.gameState && room.gameState.gameStarted) {
                 delete room.clients[ws.playerId];
+                if (Object.keys(room.clients).length === 0) {
+                    clearInterval(room.gameInterval);
+                    activeRooms.delete(ws.roomId);
+                }
             } else {
                 delete room.clients[ws.playerId];
                 delete room.lobbyReady[ws.playerId];
+                room.playerIdsByUser.delete(ws.zoomUserId);
                 if (room.gameState) room.gameState.removePlayer(ws.playerId);
                 
                 if (wasHost) {
@@ -1729,5 +1763,4 @@ wss.on('connection', (ws) => {
 httpServer.listen(PORT, () => {
     console.log(`HTTP Server running on http://localhost:${PORT}`);
     console.log(`WebSocket Server running on ws://localhost:${PORT}/ws`);
-    console.log(`Share this URL with friends: http://YOUR_IP:${PORT}`);
 });

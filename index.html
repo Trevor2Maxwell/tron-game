@@ -5,6 +5,8 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>TRON Light Cycles - Multiplayer Game</title>
     <script src="https://cdn.jsdelivr.net/npm/msgpack-lite@0.1.26/dist/msgpack.min.js"></script>
+    <script src="https://appssdk.zoom.us/sdk.js"></script>
+    <meta name="zoom-invite-context" content="">
     <style>
         * {
             margin: 0;
@@ -406,11 +408,11 @@
                     <h3>Light Cycle Battle for Zoom</h3>
                 </div>
 
-                <div id="authStatus" class="auth-status">
-                    <p style="color: #ff6666;">Login required to play</p>
+                <div id="authStatus" class="auth-status" role="status">
+                    Open the game from Apps inside a Zoom meeting.
                 </div>
 
-                <button id="zoomLoginBtn" class="zoom-login-btn">
+                <button id="zoomLoginBtn" class="zoom-login-btn" style="display: none;">
                     LOGIN WITH ZOOM
                 </button>
             </div>
@@ -459,7 +461,8 @@
                     <p><strong>Disc Mechanic:</strong> HOLD E to hold disc at your side, RELEASE to throw. Disc kills on contact!</p>
                 </div>
 
-                <button id="joinGameBtn">JOIN GAME</button>
+                <button id="joinGameBtn">CREATE LOBBY AND INVITE</button>
+                <p id="setupStatus" role="status"></p>
             </div>
 
             <div id="lobby">
@@ -467,6 +470,8 @@
                 <div class="info-text" id="lobbyReady">Ready: 0/2</div>
                 <div class="info-text" id="lobbyMode">Mode: TIME</div>
                 <button id="readyBtn">READY</button>
+                <button id="inviteAgainBtn" hidden>INVITE AGAIN</button>
+                <p id="inviteStatus" role="status"></p>
             </div>
 
             <div id="game-container">
@@ -495,12 +500,14 @@
 
     <script nonce="{{CSP_NONCE}}">
         // ===== AUTH & PAYMENT (from Zoom integration) =====
-        let isAuthenticated = false;
-        let hasPaid = false;
-        let isDevMode = false;
         let currentUser = null;
-        let currentRoomId = null;
-        let currentUserSessionId = null;
+        let canSendInvitations = false;
+        const authStatus = document.getElementById('authStatus');
+        const zoomLoginBtn = document.getElementById('zoomLoginBtn');
+        const joinGameBtn = document.getElementById('joinGameBtn');
+        const setupStatus = document.getElementById('setupStatus');
+        const inviteStatus = document.getElementById('inviteStatus');
+        const inviteAgainBtn = document.getElementById('inviteAgainBtn');
 
         function loginWithZoom() {
             window.location.href = '/auth/zoom';
@@ -532,12 +539,11 @@
             }
         }
 
-        async function checkAuthStatus() {
+        function savePurchaseSession() {
             const urlParams = new URLSearchParams(window.location.search);
             const sessionId = urlParams.get('session');
 
-            currentRoomId = urlParams.get('roomId') || 'dev_room';
-            currentUserSessionId = sessionId || localStorage.getItem('tronSessionId');
+            const currentUserSessionId = sessionId || localStorage.getItem('tronSessionId');
 
             if (sessionId) {
                 localStorage.setItem('tronSessionId', sessionId);
@@ -549,6 +555,10 @@
                 window.history.replaceState(null, '', cleanPath + window.location.hash);
             }
 
+            return currentUserSessionId;
+        }
+
+        async function getPurchaseSession(currentUserSessionId) {
             if (currentUserSessionId) {
                 try {
                     const response = await fetch('/auth/status', {
@@ -556,51 +566,51 @@
                     });
                     if (!response.ok) throw new Error('Could not check your session');
                     const data = await response.json();
-                    isAuthenticated = data.authenticated;
-                    currentUser = isAuthenticated ? data.user : null;
-                    hasPaid = isAuthenticated && data.paid;
-                    if (!isAuthenticated) {
+                    currentUser = data.authenticated ? data.user : null;
+                    if (!currentUser) {
                         localStorage.removeItem('tronSessionId');
-                        currentUserSessionId = null;
                     }
-                } catch (error) {
-                    console.error('Error checking auth status:', error);
-                    isAuthenticated = false;
+                } catch {
                     currentUser = null;
-                    hasPaid = false;
                 }
-            } else if (urlParams.get('dev') === 'true') {
-                isDevMode = true;
-                isAuthenticated = true;
-                hasPaid = true;
-                currentUser = { id: 'dev_user', email: 'dev@test.com', name: 'Developer' };
             }
-            updateAuthUI();
         }
 
-        function updateAuthUI() {
-            const authStatus = document.getElementById('authStatus');
-            const zoomLoginBtn = document.getElementById('zoomLoginBtn');
+        async function openZoomGame() {
+            try {
+                const sessionId = savePurchaseSession();
+                const config = await zoomSdk.config({
+                    version: '0.16',
+                    capabilities: ['getAppContext', 'sendAppInvitationToAllParticipants']
+                });
+                const launch = document.querySelector('meta[name="zoom-invite-context"]');
+                const context = launch.content || (await zoomSdk.getAppContext()).context;
+                launch.remove();
+                const response = await fetch('/api/lobby-access', {
+                    headers: { Authorization: `ZoomApp ${context}` }
+                });
+                if (!response.ok) return;
 
-            if (isAuthenticated) {
-                if (hasPaid) {
-                    authStatus.innerHTML = '<p style="color: #00ff00;">&#x2705; Zoom authenticated - Lifetime access unlocked!</p>';
-                    zoomLoginBtn.style.display = 'none';
-                    console.log('User authenticated and paid, switching to game screen...');
-                    setTimeout(() => {
-                        switchToGameScreen();
-                    }, 1000);
-                } else {
-                    authStatus.innerHTML = '<p style="color: #ffff00;">&#x1F512; Zoom authenticated - Get lifetime access to play!</p>';
-                    zoomLoginBtn.textContent = 'LIFETIME ACCESS';
-                    zoomLoginBtn.onclick = initiatePayment;
-                    zoomLoginBtn.style.display = 'block';
+                const access = await response.json();
+                canSendInvitations = !config.unsupportedApis?.includes('sendAppInvitationToAllParticipants');
+                if (access.invited || access.canRejoin) {
+                    authStatus.textContent = 'Joining the lobby…';
+                    connectToGame('join_lobby', context);
+                    return;
                 }
-            } else {
-                authStatus.innerHTML = '<p style="color: #ff6666;">&#x1F6AB; Not authenticated - Login with Zoom for full experience</p>';
+                if (access.canHost) {
+                    if (canSendInvitations) switchToGameScreen();
+                    else authStatus.textContent = 'Zoom invitations are unavailable. Reopen the game in an updated Zoom desktop app.';
+                    return;
+                }
+
+                await getPurchaseSession(sessionId);
+                authStatus.textContent = 'Open the host’s Zoom invitation to join for free. To start your own lobby, get hosting access.';
+                zoomLoginBtn.textContent = currentUser ? 'GET HOSTING ACCESS' : 'SIGN IN TO HOST';
+                zoomLoginBtn.onclick = currentUser ? initiatePayment : loginWithZoom;
                 zoomLoginBtn.style.display = 'block';
-                zoomLoginBtn.textContent = 'LOGIN WITH ZOOM';
-                zoomLoginBtn.onclick = loginWithZoom;
+            } catch {
+                // The SDK is unavailable in a regular browser.
             }
         }
 
@@ -757,40 +767,63 @@
                 e.target.value === 'lives' ? 'block' : 'none';
         });
 
-        function connectToGame() {
-            // Auth + payment gate
-            if (!isAuthenticated || !hasPaid) {
-                alert('Please login and purchase access to play the game!');
+        async function createLobby() {
+            if (joinGameBtn.disabled) return;
+            if (!document.getElementById('playerName').value.trim()) {
+                setupStatus.textContent = 'Enter your name to create a lobby.';
                 return;
             }
-
-            const playerName = document.getElementById('playerName').value.trim();
-            if (!playerName) {
-                alert('Please enter your name');
-                return;
+            joinGameBtn.disabled = true;
+            setupStatus.textContent = 'Creating your lobby…';
+            try {
+                const { context } = await zoomSdk.getAppContext();
+                connectToGame('create_lobby', context);
+            } catch {
+                setupStatus.textContent = 'Open the game from Apps inside a Zoom meeting and try again.';
+                joinGameBtn.disabled = false;
             }
+        }
 
+        async function inviteMeeting() {
+            const socket = ws;
+            if (!isHost || !canSendInvitations || inviteAgainBtn.disabled || socket?.readyState !== WebSocket.OPEN) return;
+            inviteAgainBtn.disabled = true;
+            inviteStatus.textContent = 'Sending Zoom invitations…';
+            try {
+                const { invitationUUID } = await zoomSdk.sendAppInvitationToAllParticipants();
+                if (!invitationUUID || socket.readyState !== WebSocket.OPEN) throw new Error('Invitation unavailable');
+                socket.send(JSON.stringify({ type: 'register_invitation', invitationId: invitationUUID }));
+            } catch {
+                inviteStatus.textContent = 'Zoom could not send the invitation. Try Invite again.';
+                inviteAgainBtn.disabled = false;
+            }
+        }
+
+        function connectToGame(action, context, retries = 0) {
             const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
             const wsHost = window.location.hostname;
             const wsPort = window.location.port ? `:${window.location.port}` : '';
-            ws = new WebSocket(`${wsProtocol}//${wsHost}${wsPort}/ws`);
+            const socket = new WebSocket(`${wsProtocol}//${wsHost}${wsPort}/ws`);
+            ws = socket;
+            let joined = false;
+            let joinRejected = false;
+            const messageArea = action === 'create_lobby' ? setupStatus : authStatus;
 
-            ws.onopen = () => {
+            socket.onopen = () => {
                 const numPlayers = parseInt(document.getElementById('numPlayers').value);
                 const gameMode = document.getElementById('gameMode').value;
                 const timeLimit = parseInt(document.getElementById('timeLimit').value);
                 const maxLives = parseInt(document.getElementById('maxLives').value);
 
-                ws.send(JSON.stringify({
-                    type: 'join',
-                    name: playerName,
-                    roomId: currentRoomId,
-                    sessionId: currentUserSessionId,
+                socket.send(JSON.stringify({
+                    type: action,
+                    name: document.getElementById('playerName').value.trim(),
+                    context,
                     settings: { numPlayers, gameMode, timeLimit, maxLives }
                 }));
             };
 
-            ws.onmessage = async (event) => {
+            socket.onmessage = async (event) => {
                 let data;
 
                 // Handle both binary (msgpack) and JSON messages
@@ -805,6 +838,7 @@
                 }
 
                 if (data.type === 'join_success') {
+                    joined = true;
                     playerId = data.playerId;
                     isHost = data.isHost;
                     console.log('Joined as:', playerId, isHost ? '(HOST)' : '');
@@ -821,14 +855,24 @@
                         document.getElementById('maxLives').disabled = true;
                     }
 
+                    switchToGameScreen();
                     showGameSection('lobby');
-                } else if (data.type === 'reconnected') {
-                    playerId = data.playerId;
-                    isHost = data.isHost;
-                    console.log('Reconnected seamlessly to active game!');
-                    showGameSection('game-container');
+                    inviteAgainBtn.hidden = !isHost || !canSendInvitations;
+                    if (data.created) inviteMeeting();
                 } else if (data.type === 'join_failed') {
-                    alert('Failed to join: ' + data.reason);
+                    joinRejected = true;
+                    if (data.retry && retries < 4) {
+                        setTimeout(() => connectToGame(action, context, retries + 1), 400);
+                    } else {
+                        messageArea.textContent = data.reason;
+                        joinGameBtn.disabled = false;
+                    }
+                } else if (data.type === 'invitation_registered') {
+                    inviteStatus.textContent = 'Invitation sent. Waiting for players to join.';
+                    inviteAgainBtn.disabled = false;
+                } else if (data.type === 'invitation_failed') {
+                    inviteStatus.textContent = 'The lobby could not save the invitation. Try Invite again.';
+                    inviteAgainBtn.disabled = false;
                 } else if (data.type === 'host_disconnected') {
                     alert('Host disconnected. Game session ended.');
                     location.reload();
@@ -870,13 +914,16 @@
                 }
             };
 
-            ws.onerror = (error) => {
-                console.error('WebSocket error:', error);
-                alert('Connection error. Make sure the server is running.');
-            };
-
-            ws.onclose = () => {
-                console.log('Disconnected from server');
+            socket.onclose = () => {
+                if (ws !== socket || joinRejected) return;
+                if (!joined) {
+                    messageArea.textContent = 'Could not connect to the game. Try opening it again.';
+                    joinGameBtn.disabled = false;
+                } else {
+                    inviteStatus.textContent = 'You were disconnected. Reopen the game to reconnect.';
+                    document.getElementById('readyBtn').disabled = true;
+                    inviteAgainBtn.disabled = true;
+                }
             };
 
             console.log('WebSocket connecting...');
@@ -1250,11 +1297,11 @@
         // ===== INIT =====
         document.getElementById('audioControl').addEventListener('click', toggleAudio);
         document.getElementById('volumeSlider').addEventListener('input', event => updateVolume(event.target.value));
-        document.getElementById('zoomLoginBtn').onclick = loginWithZoom;
-        document.getElementById('joinGameBtn').addEventListener('click', connectToGame);
+        joinGameBtn.addEventListener('click', createLobby);
+        inviteAgainBtn.addEventListener('click', inviteMeeting);
         document.getElementById('readyBtn').addEventListener('click', sendReady);
         document.getElementById('playAgainBtn').addEventListener('click', () => location.reload());
-        checkAuthStatus();
+        openZoomGame();
     </script>
 </body>
 </html>
