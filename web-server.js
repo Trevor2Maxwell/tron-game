@@ -6,6 +6,8 @@ const msgpack = require('msgpack-lite');
 const Database = require('better-sqlite3');
 const stripe = require('stripe')(process.env.STRIPE_API_SECRET);
 const crypto = require('crypto');
+const { readZoomMeeting } = require('./zoom-meeting');
+const { createZoomClientAuth, getZoomProfile } = require('./zoom-client-auth');
 require('dotenv').config();
 
 // Session management functions
@@ -65,6 +67,8 @@ db.exec(`
     created_at TEXT DEFAULT CURRENT_TIMESTAMP
   );
 `);
+
+const paidHost = db.prepare('SELECT 1 FROM paid_hosts WHERE zoom_user_id = ?');
 
 // Efficient comparison functions - avoid expensive JSON.stringify
 function arrayEquals(a, b) {
@@ -501,21 +505,24 @@ class GameState {
         delete this.cycles[playerId];
     }
 
-    startGame() {
+    prepareRound() {
         const actualPlayerCount = Object.keys(this.cycles).length;
         const [width, height] = MAP_SIZES[actualPlayerCount] || MAP_SIZES[2];
         this.gridWidth = width;
         this.gridHeight = height;
+        this.maxWalls = 3 + actualPlayerCount * 2;
         
         for (const cycle of Object.values(this.cycles)) {
             cycle.gridWidth = width;
             cycle.gridHeight = height;
             cycle.resetPosition();
         }
-        
+    }
+
+    startGame() {
         this.gameStarted = true;
         this.startTime = Date.now();
-        console.log(`[SERVER] Game starting with ${actualPlayerCount} players, map size: ${width}x${height}`);
+        console.log(`[SERVER] Game starting with ${Object.keys(this.cycles).length} players, map size: ${this.gridWidth}x${this.gridHeight}`);
     }
 
     update() {
@@ -922,16 +929,80 @@ class GameState {
 
 // Zoom OAuth Configuration
 const ZOOM_CONFIG = {
-    clientId: process.env.ZOOM_CLIENT_ID || 'YOUR_CLIENT_ID_HERE',
-    clientSecret: process.env.ZOOM_CLIENT_SECRET || 'YOUR_CLIENT_SECRET_HERE',
+    clientId: process.env.ZOOM_CLIENT_ID,
+    clientSecret: process.env.ZOOM_CLIENT_SECRET,
+    homeUrl: 'https://tron-game-zoom.fly.dev/',
     redirectUri: 'https://tron-game-zoom.fly.dev/auth/zoom/callback',
     authUrl: 'https://zoom.us/oauth/authorize',
     tokenUrl: 'https://zoom.us/oauth/token'
 };
+const zoomEnvironments = [
+    ZOOM_CONFIG,
+    {
+        ...ZOOM_CONFIG,
+        clientId: process.env.ZOOM_PRODUCTION_CLIENT_ID,
+        clientSecret: process.env.ZOOM_PRODUCTION_CLIENT_SECRET
+    }
+].filter(config => config.clientId && config.clientSecret);
+const zoomClientAuth = createZoomClientAuth();
+
+function verifyZoomLaunch(token) {
+    for (const config of zoomEnvironments) {
+        const meeting = readZoomMeeting(token, config);
+        if (meeting) return { meeting, config };
+    }
+    return null;
+}
+
+async function handleZoomClientAuth(req, res, pathname) {
+    const send = (status, data) => {
+        res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify(data));
+    };
+    if (req.method !== 'POST') {
+        res.setHeader('Allow', 'POST');
+        return send(405, { error: 'Method not allowed.' });
+    }
+    const launch = verifyZoomLaunch(req.headers.authorization?.match(/^ZoomApp ([^ ]+)$/)?.[1]);
+    if (!launch) return send(403, { error: 'Reopen the game inside your Zoom meeting.' });
+    const { meeting, config } = launch;
+    if (pathname === '/auth/client/start') {
+        const challenge = zoomClientAuth.begin(meeting, config);
+        return challenge ? send(200, challenge) : send(429, { error: 'Try signing in again in a minute.' });
+    }
+
+    try {
+        let body = '';
+        for await (const chunk of req) {
+            body += chunk;
+            if (body.length > 8192) return send(413, { error: 'Sign-in response is too large.' });
+        }
+        const { code, state, redirectUri } = JSON.parse(body);
+        if (typeof code !== 'string' || !code || typeof state !== 'string') {
+            return send(400, { error: 'Zoom did not return a sign-in code.' });
+        }
+        const verifier = zoomClientAuth.consume(state, meeting, config);
+        if (!verifier) return send(403, { error: 'This sign-in request expired. Try again.' });
+
+        const profile = await getZoomProfile(config, code, verifier, redirectUri);
+        if (profile.id !== meeting.userId || !profile.email) {
+            return send(403, { error: 'The signed-in account did not match the Zoom meeting.' });
+        }
+        const name = [profile.first_name, profile.last_name].filter(Boolean).join(' ');
+        const sessionId = createSession(profile.id, profile.email, name);
+        return send(200, { sessionId, user: { id: profile.id } });
+    } catch {
+        return send(502, { error: 'Zoom sign-in could not finish. Try again.' });
+    }
+}
 
 // OAuth endpoints
 function handleOAuthRoutes(req, res) {
     const url = new URL(req.url, `http://${req.headers.host}`);
+    if (url.pathname === '/auth/client/start' || url.pathname === '/auth/client/finish') {
+        void handleZoomClientAuth(req, res, url.pathname);
+        return true;
+    }
     console.log('OAuth handler called for:', url.pathname);
     
     // Start OAuth flow
@@ -939,7 +1010,7 @@ function handleOAuthRoutes(req, res) {
         console.log('OAuth request received');
         console.log('Client ID:', ZOOM_CONFIG.clientId);
         
-        if (ZOOM_CONFIG.clientId === 'YOUR_CLIENT_ID_HERE') {
+        if (!ZOOM_CONFIG.clientId || !ZOOM_CONFIG.clientSecret) {
             res.writeHead(500, { 'Content-Type': 'text/html' });
             res.end('<h1>OAuth not configured - Client ID not set</h1>');
             return true;
@@ -1043,8 +1114,7 @@ function handleOAuthRoutes(req, res) {
                                 stmt.run(user.id, tokens.access_token, tokens.refresh_token, Date.now() + (tokens.expires_in * 1000));
                                 
                                 // Check if user has paid
-                                const paidStmt = db.prepare('SELECT 1 FROM paid_hosts WHERE zoom_user_id = ?');
-                                const hasPaid = paidStmt.get(user.id) !== undefined;
+                                const hasPaid = Boolean(paidHost.get(user.id));
                                 
                                 // DEBUG: Log authentication status only (no personal data)
                                 console.log('=== USER AUTHENTICATED ===');
@@ -1098,9 +1168,7 @@ function handleOAuthRoutes(req, res) {
             const session = validateSession(sessionId);
             if (session) {
                 // Check if user has paid
-                const paidStmt = db.prepare('SELECT zoom_user_id FROM paid_hosts WHERE zoom_user_id = ?');
-                const paidRecord = paidStmt.get(session.zoom_user_id);
-                const hasPaid = !!paidRecord;
+                const hasPaid = Boolean(paidHost.get(session.zoom_user_id));
                 
                 res.writeHead(200, { 'Content-Type': 'application/json' });
                 res.end(JSON.stringify({ 
@@ -1158,22 +1226,17 @@ function handleOAuthRoutes(req, res) {
             return true;
         }
         
-        console.log('Payment session request received');
-        console.log('Stripe configured:', !!stripe);
-        console.log('Stripe secret key configured:', !!process.env.STRIPE_API_SECRET);
-        
-        let body = '';
-        req.on('data', chunk => body += chunk);
+        const sessionId = req.headers.authorization?.match(/^Bearer ([a-f0-9]{64})$/i)?.[1];
+        const buyer = sessionId ? validateSession(sessionId) : null;
+        if (!buyer) {
+            res.writeHead(401, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Sign in to Zoom again before opening checkout.' }));
+            return true;
+        }
+
+        req.resume();
         req.on('end', async () => {
             try {
-                const { zoomUserId } = JSON.parse(body); // Only need zoomUserId
-                console.log('Payment session creation started');
-                
-                // Look up user data from our database (not client)
-                const userStmt = db.prepare('SELECT user_email FROM user_sessions WHERE zoom_user_id = ? ORDER BY created_at DESC LIMIT 1');
-                const userRecord = userStmt.get(zoomUserId);
-                const userEmail = userRecord ? userRecord.user_email : null;
-                
                 if (!stripe) {
                     console.error('Stripe not initialized - missing STRIPE_API_SECRET');
                     res.writeHead(500, { 'Content-Type': 'application/json' });
@@ -1194,11 +1257,11 @@ function handleOAuthRoutes(req, res) {
                     }],
                     success_url: `https://tron-game-zoom.fly.dev/payment-success?session_id={CHECKOUT_SESSION_ID}`,
                     cancel_url: `https://tron-game-zoom.fly.dev/payment-cancelled`,
-                    customer_email: userEmail,
+                    customer_email: buyer.user_email,
                     discounts: [], // Allow promo codes
                     allow_promotion_codes: true, // Enable promo code field
                     tax_id_collection: { enabled: true }, // Show tax breakdown - Canadian digital goods tax ID
-                    metadata: { zoom_user_id: zoomUserId } // Store user ID for payment verification
+                    metadata: { zoom_user_id: buyer.zoom_user_id } // Store user ID for payment verification
                 });
                 
                 console.log('Stripe session created:', session.id);
@@ -1343,6 +1406,7 @@ function handleOAuthRoutes(req, res) {
 }
 
 const publicFiles = new Map([
+    ['msgpack.min.js', 'application/javascript; charset=utf-8'],
     ['index.html', 'text/html; charset=utf-8'],
     ['privacy.html', 'text/html; charset=utf-8'],
     ['tos.html', 'text/html; charset=utf-8'],
@@ -1367,13 +1431,14 @@ function serveHtml(res, content, host) {
         "default-src 'self'",
         "base-uri 'none'",
         "object-src 'none'",
-        `script-src 'self' 'nonce-${nonce}' https://appssdk.zoom.us https://cdn.jsdelivr.net https://js.stripe.com`,
+        `script-src 'self' 'nonce-${nonce}' https://appssdk.zoom.us https://js.stripe.com`,
         "style-src 'self' 'unsafe-inline'",
         "img-src 'self' data:",
         "frame-src https://js.stripe.com https://hooks.stripe.com",
         `connect-src ${connectSources.join(' ')}`
     ].join('; '));
-    return content.toString('utf8').replace('<script nonce="{{CSP_NONCE}}">', `<script nonce="${nonce}">`);
+    return content.toString('utf8')
+        .replace('<script nonce="{{CSP_NONCE}}">', `<script nonce="${nonce}">`);
 }
 
 const httpServer = http.createServer((req, res) => {
@@ -1387,6 +1452,29 @@ const httpServer = http.createServer((req, res) => {
     }
     
     const parsedUrl = new URL(req.url, `http://${req.headers.host}`);
+    if (parsedUrl.pathname === '/api/lobby-access' && req.method === 'GET') {
+        const authorization = req.headers.authorization || '';
+        const meeting = verifyZoomLaunch(authorization.match(/^ZoomApp ([^ ]+)$/)?.[1])?.meeting;
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('Content-Type', 'application/json');
+        if (!meeting) {
+            res.writeHead(403);
+            res.end(JSON.stringify({ error: 'This Zoom launch could not be verified. Reopen the game from Apps inside the meeting.' }));
+            return;
+        }
+
+        const room = activeRooms.get(meeting.meetingId);
+        const sessionId = req.headers['x-game-session'];
+        const session = typeof sessionId === 'string' && /^[a-f0-9]{64}$/i.test(sessionId)
+            ? validateSession(sessionId) : null;
+        res.end(JSON.stringify({
+            canHost: Boolean(paidHost.get(meeting.userId)),
+            canRejoin: Boolean(room?.playerIdsByIdentity.has(`zoom:${meeting.userId}`)),
+            signedIn: session?.zoom_user_id === meeting.userId
+        }));
+        return;
+    }
+
     let filename;
     try {
         filename = parsedUrl.pathname === '/' ? 'index.html' : decodeURIComponent(parsedUrl.pathname.slice(1));
@@ -1407,7 +1495,9 @@ const httpServer = http.createServer((req, res) => {
         return;
     }
 
-    fs.readFile(path.join(__dirname, filename), (error, content) => {
+    const filePath = filename === 'msgpack.min.js'
+        ? require.resolve('msgpack-lite/dist/msgpack.min.js') : path.join(__dirname, filename);
+    fs.readFile(filePath, (error, content) => {
         if (error) {
             if (error.code === 'ENOENT') {
                 res.writeHead(404);
@@ -1418,28 +1508,36 @@ const httpServer = http.createServer((req, res) => {
             }
             return;
         }
+        if (filename === 'index.html') res.setHeader('Cache-Control', 'no-store');
         const body = contentType.startsWith('text/html') ? serveHtml(res, content, parsedUrl.host) : content;
         res.writeHead(200, { 'Content-Type': contentType });
         res.end(req.method === 'HEAD' ? undefined : body);
     });
 });
 
-const wss = new WebSocket.Server({ server: httpServer, path: '/ws' });
+const wss = new WebSocket.Server({ server: httpServer, path: '/ws', maxPayload: 16 * 1024 });
 
 class GameRoom {
-    constructor(roomId) {
-        this.roomId = roomId;
+    constructor(id) {
+        this.id = id;
         this.gameState = null;
         this.clients = {}; // playerId -> ws
         this.lobbyReady = {}; // playerId -> boolean
-        this.playerSessions = {}; // sessionId -> playerId
+        this.playerIdsByIdentity = new Map();
+        this.nextPlayerNumber = 0;
+        this.browserInviteToken = crypto.randomBytes(24).toString('base64url');
+        this.hostPlayToken = crypto.randomBytes(24).toString('base64url');
+        this.hostPlaySocket = null;
+        this.startRequested = false;
+        this.countdownSeconds = 0;
+        this.countdownTimer = null;
+        this.hostSound = { type: 'host_sound', enabled: true, volume: 100 };
         this.numPlayers = 2;
         this.gameMode = 'time';
         this.timeLimit = 300;
         this.maxLives = 5;
         this.gameInterval = null;
         this.previousState = null;
-        this.useBinaryProtocol = true;
     }
 
     configure(settings) {
@@ -1468,9 +1566,45 @@ class GameRoom {
         this.broadcast(lobbyData);
     }
 
+    countdownMessage() {
+        return { type: 'round_countdown', seconds: this.countdownSeconds };
+    }
+
+    previewMessage() {
+        return { type: 'round_preview', state: this.gameState.toJSON() };
+    }
+
+    updateRoundPreview() {
+        this.gameState.prepareRound();
+        this.broadcast(this.previewMessage());
+    }
+
+    startCountdown() {
+        this.countdownSeconds = 10;
+        this.updateRoundPreview();
+        this.broadcast(this.countdownMessage());
+        this.countdownTimer = setInterval(() => {
+            this.countdownSeconds--;
+            if (this.countdownSeconds === 0) {
+                this.clearCountdown();
+                this.startGame();
+            } else {
+                this.broadcast(this.countdownMessage());
+            }
+        }, 1000);
+    }
+
+    clearCountdown() {
+        clearInterval(this.countdownTimer);
+        this.countdownTimer = null;
+        this.countdownSeconds = 0;
+    }
+
     startGame() {
         if (this.gameState) {
             this.gameState.startGame();
+            sendJson(this.clients.player_0, { type: 'round_started' });
+            this.broadcast({ type: 'game_update', state: this.gameState.toJSON() });
             this.gameInterval = setInterval(() => {
                 if (!this.gameState) {
                     clearInterval(this.gameInterval);
@@ -1483,10 +1617,12 @@ class GameRoom {
                 });
 
                 if (this.gameState.gameOver) {
-                    console.log(`[Room ${this.roomId}] Game over! Winner: ${this.gameState.winner ? this.gameState.winner.name : 'None'}`);
                     clearInterval(this.gameInterval);
                     this.gameInterval = null;
                     this.gameState = null;
+                    browserInvites.delete(this.browserInviteToken);
+                    hostPlayLinks.delete(this.hostPlayToken);
+                    sendJson(this.clients.player_0, { type: 'round_finished' });
                 }
             }, 1000 / 15);
         }
@@ -1561,28 +1697,165 @@ class GameRoom {
             messageToSend = delta;
             this.previousState = JSON.parse(JSON.stringify(data));
         }
-        let message;
-        if (this.useBinaryProtocol && data.type === 'game_update') {
-            message = msgpack.encode(messageToSend);
-        } else {
-            message = JSON.stringify(messageToSend);
-        }
-        for (const ws of Object.values(this.clients)) {
-            if (ws.readyState === WebSocket.OPEN) {
-                ws.send(message);
-            }
+        const gameViewMessage = data.type === 'game_update' || data.type === 'round_preview';
+        const recipients = Object.values(this.clients).filter(ws => !gameViewMessage || ws.playerId !== 'player_0');
+        if (this.hostPlaySocket) recipients.push(this.hostPlaySocket);
+        let binary;
+        let json;
+        for (const ws of recipients) {
+            if (ws.readyState !== WebSocket.OPEN) continue;
+            if (ws.acceptsBinary && data.type === 'game_update') ws.send(binary ??= msgpack.encode(messageToSend));
+            else ws.send(json ??= JSON.stringify(messageToSend));
         }
     }
 }
 
 const activeRooms = new Map();
+const browserInvites = new Map();
+const hostPlayLinks = new Map();
 
-function getRoom(roomId) {
-    if (!activeRooms.has(roomId)) {
-        activeRooms.set(roomId, new GameRoom(roomId));
-        console.log(`[SERVER] Created new room: ${roomId}`);
+function sendJson(ws, message) {
+    if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(message));
+}
+
+function closeRoom(room) {
+    room.clearCountdown();
+    clearInterval(room.gameInterval);
+    activeRooms.delete(room.id);
+    browserInvites.delete(room.browserInviteToken);
+    hostPlayLinks.delete(room.hostPlayToken);
+}
+
+function rejectJoin(ws, reason) {
+    ws.send(JSON.stringify({ type: 'join_failed', reason }));
+    ws.close();
+}
+
+function joinZoomLobby(ws, data) {
+    const meeting = verifyZoomLaunch(data.context)?.meeting;
+    if (!meeting) return rejectJoin(ws, 'Open the game from Apps inside a Zoom meeting.');
+
+    let room = activeRooms.get(meeting.meetingId);
+    const identity = `zoom:${meeting.userId}`;
+    const creating = data.type === 'create_lobby' && !room;
+    if (creating) {
+        if (!paidHost.get(meeting.userId)) return rejectJoin(ws, 'You need hosting access to create a lobby.');
+
+        room = new GameRoom(meeting.meetingId);
+        room.configure(data.settings || {});
+        room.gameState = new GameState(room.numPlayers, room.gameMode, room.timeLimit, room.maxLives);
+        activeRooms.set(meeting.meetingId, room);
+        browserInvites.set(room.browserInviteToken, room);
+        hostPlayLinks.set(room.hostPlayToken, room);
+    } else if (!room?.playerIdsByIdentity.has(identity)) {
+        if (data.type === 'create_lobby') return rejectJoin(ws, 'There is already a lobby in this meeting.');
+        return rejectJoin(ws, 'Open the host’s lobby link to join.');
     }
-    return activeRooms.get(roomId);
+
+    joinRoom(ws, room, data, { identity });
+}
+
+function joinBrowserLobby(ws, data) {
+    const room = browserInvites.get(data.inviteToken);
+    if (!room?.gameState) return rejectJoin(ws, 'This lobby link has expired. Ask the host for a new one.');
+
+    const previousSession = data.guestSession;
+    const previousIdentity = `browser:${typeof previousSession === 'string' ? previousSession : ''}`;
+    const returningGuest = room.playerIdsByIdentity.has(previousIdentity);
+    if (room.gameState.gameStarted && !returningGuest) {
+        return rejectJoin(ws, 'The round has already started.');
+    }
+
+    const guestSession = returningGuest ? previousSession : crypto.randomBytes(24).toString('base64url');
+    joinRoom(ws, room, data, { identity: `browser:${guestSession}`, guestSession });
+}
+
+function cancelRoundStart(room, reason) {
+    room.startRequested = false;
+    if (room.countdownTimer) {
+        room.clearCountdown();
+        room.broadcast({ type: 'countdown_cancelled' });
+    }
+    sendJson(room.clients.player_0, { type: 'start_failed', reason, canStart: Object.keys(room.clients).length >= 2 });
+}
+
+function startRequestedRound(room) {
+    if (!room.startRequested || room.countdownTimer || room.gameState.gameStarted) return;
+    const hostPanel = room.clients.player_0;
+    if (Object.keys(room.clients).length < 2) {
+        cancelRoundStart(room, 'Wait for at least one other player to join.');
+    } else if (room.hostPlaySocket?.readyState === WebSocket.OPEN) {
+        room.startRequested = false;
+        room.startCountdown();
+    } else {
+        sendJson(hostPanel, { type: 'start_waiting' });
+    }
+}
+
+function joinHostPlayWindow(ws, data) {
+    const room = hostPlayLinks.get(data.playToken);
+    if (!room?.gameState) return rejectJoin(ws, 'This play window has expired. Start a new game in Zoom.');
+    const previousSocket = room.hostPlaySocket;
+    room.hostPlaySocket = ws;
+    ws.roomId = room.id;
+    ws.playerId = 'player_0';
+    ws.acceptsBinary = data.acceptsBinary === true;
+    previousSocket?.close();
+    sendJson(ws, { type: 'join_success', playerId: ws.playerId, isHost: true });
+    sendJson(ws, room.hostSound);
+    sendJson(room.clients.player_0, { type: 'host_play_connected' });
+    if (room.gameState.gameStarted) sendJson(ws, { type: 'game_update', state: room.gameState.toJSON() });
+    else if (room.countdownTimer) {
+        sendJson(ws, room.previewMessage());
+        sendJson(ws, room.countdownMessage());
+    }
+    else startRequestedRound(room);
+}
+
+function joinRoom(ws, room, data, { identity, guestSession }) {
+    if (!room.gameState) return rejectJoin(ws, 'The round has ended. Ask the host to start a new lobby.');
+
+    const existingPlayer = room.playerIdsByIdentity.get(identity);
+    const playerId = existingPlayer || `player_${room.nextPlayerNumber}`;
+    if (!existingPlayer) {
+        const enteredName = typeof data.name === 'string' ? data.name.trim().replace(/[<>]/g, '').slice(0, 15) : '';
+        const name = enteredName || `Player ${room.nextPlayerNumber + 1}`;
+        if (!room.gameState.addPlayer(playerId, name)) return rejectJoin(ws, 'The lobby is full.');
+        room.nextPlayerNumber++;
+        room.playerIdsByIdentity.set(identity, playerId);
+        room.lobbyReady[playerId] = false;
+    }
+
+    const previousSocket = room.clients[playerId];
+    ws.roomId = room.id;
+    ws.identity = identity;
+    ws.playerId = playerId;
+    ws.acceptsBinary = data.acceptsBinary === true;
+    room.clients[playerId] = ws;
+    if (previousSocket) previousSocket.close();
+
+    ws.send(JSON.stringify({
+        type: 'join_success', playerId, isHost: playerId === 'player_0',
+        inviteToken: playerId === 'player_0' ? room.browserInviteToken : undefined,
+        playToken: playerId === 'player_0' ? room.hostPlayToken : undefined,
+        guestSession,
+        numPlayers: room.numPlayers, gameMode: room.gameMode,
+        timeLimit: room.timeLimit, maxLives: room.maxLives
+    }));
+    if (playerId === 'player_0') sendJson(ws, room.hostSound);
+    if (room.gameState.gameStarted) {
+        if (playerId === 'player_0') {
+            sendJson(ws, { type: 'round_started' });
+            if (room.hostPlaySocket) sendJson(ws, { type: 'host_play_connected' });
+        } else sendJson(ws, { type: 'game_update', state: room.gameState.toJSON() });
+    } else {
+        room.broadcastLobbyUpdate();
+        if (room.countdownTimer) {
+            if (!existingPlayer) room.updateRoundPreview();
+            else if (playerId !== 'player_0') sendJson(ws, room.previewMessage());
+            sendJson(ws, room.countdownMessage());
+        }
+    }
 }
 
 wss.on('connection', (ws) => {
@@ -1594,125 +1867,91 @@ wss.on('connection', (ws) => {
         try { data = JSON.parse(message); } catch (e) { return; }
         if (!data || typeof data !== 'object') return;
 
+        if (data.type === 'create_lobby' || data.type === 'join_lobby') {
+            if (!ws.roomId) joinZoomLobby(ws, data);
+            return;
+        }
+        if (data.type === 'join_browser_lobby') {
+            if (!ws.roomId) joinBrowserLobby(ws, data);
+            return;
+        }
+        if (data.type === 'join_host_play') {
+            if (!ws.roomId) joinHostPlayWindow(ws, data);
+            return;
+        }
         if (data.type === 'join') {
-            const roomId = data.roomId || 'dev_room';
-            const sessionId = data.sessionId || null;
-            ws.roomId = roomId;
-            const room = getRoom(roomId);
+            return rejectJoin(ws, 'Refresh the game and open it from Apps inside a Zoom meeting.');
+        }
 
-            if (sessionId && room.playerSessions[sessionId]) {
-                const oldPlayerId = room.playerSessions[sessionId];
-                if (room.clients[oldPlayerId] && room.clients[oldPlayerId] !== ws) {
-                    room.clients[oldPlayerId].close();
-                }
-                
-                room.clients[oldPlayerId] = ws;
-                ws.playerId = oldPlayerId;
-                
-                const isHost = oldPlayerId === 'player_0';
-                
-                if (room.gameState && room.gameState.gameStarted) {
-                    ws.send(JSON.stringify({ type: 'reconnected', isHost: isHost, playerId: oldPlayerId }));
-                    console.log(`[SERVER] Player ${oldPlayerId} seamlessly reconnected to room ${roomId}`);
-                    return;
-                }
+        const room = activeRooms.get(ws.roomId);
+        if (!room || (room.clients[ws.playerId] !== ws && room.hostPlaySocket !== ws)) return;
+        const hostPanel = room.clients.player_0 === ws;
+
+        if (data.type === 'start_round') {
+            if (!hostPanel || !room.gameState || room.countdownTimer || room.gameState.gameStarted) return;
+            room.startRequested = true;
+            startRequestedRound(room);
+        } else if (data.type === 'set_player_limit') {
+            if (!hostPanel || !room.gameState || room.gameState.gameStarted) return;
+            if (Number.isInteger(data.limit) && data.limit >= Math.max(2, Object.keys(room.clients).length) && data.limit <= 12) {
+                room.numPlayers = data.limit;
+                room.gameState.numPlayers = data.limit;
             }
-
-            const sanitizedName = String(data.name || 'Player').substring(0, 15).replace(/[<>]/g, '');
-            if (!room.gameState) {
-                if (data.settings && typeof data.settings === 'object') {
-                    room.configure(data.settings);
-                }
-                room.gameState = new GameState(room.numPlayers, room.gameMode, room.timeLimit, room.maxLives);
-            }
-            
-            if (!ws.playerId) {
-                const playerId = `player_${Object.keys(room.gameState.cycles).length}`;
-                if (room.gameState.addPlayer(playerId, sanitizedName)) {
-                    room.clients[playerId] = ws;
-                    ws.playerId = playerId;
-                    room.lobbyReady[playerId] = false;
-                    
-                    if (sessionId) room.playerSessions[sessionId] = playerId;
-                } else {
-                    ws.send(JSON.stringify({ type: 'join_failed', reason: 'Game full' }));
-                    ws.close();
-                    return;
-                }
-            }
-
-            const isHost = ws.playerId === 'player_0';
-            ws.send(JSON.stringify({
-                type: 'join_success', playerId: ws.playerId, isHost: isHost,
-                numPlayers: room.numPlayers, gameMode: room.gameMode,
-                timeLimit: room.timeLimit, maxLives: room.maxLives
-            }));
-
             room.broadcastLobbyUpdate();
-            
+        } else if (data.type === 'close_lobby') {
+            if (!hostPanel || room.gameState) return;
+            closeRoom(room);
+            for (const client of Object.values(room.clients)) client.close();
+            room.hostPlaySocket?.close();
+        } else if (data.type === 'host_sound') {
+            if (!hostPanel || typeof data.enabled !== 'boolean' || !Number.isInteger(data.volume) ||
+                data.volume < 0 || data.volume > 100) return;
+            room.hostSound = { type: 'host_sound', enabled: data.enabled, volume: data.volume };
+            sendJson(room.hostPlaySocket, room.hostSound);
         } else if (data.type === 'ready') {
-            if (!ws.roomId) return;
-            const room = getRoom(ws.roomId);
+            if (ws.playerId === 'player_0' || !room.gameState || room.gameState.gameStarted) return;
             room.lobbyReady[ws.playerId] = true;
             room.broadcastLobbyUpdate();
-
-            if (Object.values(room.lobbyReady).every(r => r) && Object.keys(room.lobbyReady).length === room.numPlayers) {
-                room.startGame();
-            }
-        } else if (data.type === 'input') {
-            if (!ws.roomId) return;
-            const room = getRoom(ws.roomId);
-            if (room.gameState && room.gameState.gameStarted && ws.playerId in room.gameState.cycles) {
-                const validDirections = ['UP', 'DOWN', 'LEFT', 'RIGHT'];
-                if (validDirections.includes(data.direction)) {
-                    room.gameState.cycles[ws.playerId].changeDirection(data.direction);
-                }
-            }
-        } else if (data.type === 'disconnect_trail') {
-            if (!ws.roomId) return;
-            const room = getRoom(ws.roomId);
-            if (room.gameState && room.gameState.gameStarted && ws.playerId in room.gameState.cycles) {
-                room.gameState.cycles[ws.playerId].disconnectTrail();
-            }
-        } else if (data.type === 'hold_disc') {
-            if (!ws.roomId) return;
-            const room = getRoom(ws.roomId);
-            if (room.gameState && room.gameState.gameStarted && ws.playerId in room.gameState.cycles) {
-                room.gameState.cycles[ws.playerId].holdDisc();
-            }
-        } else if (data.type === 'release_disc') {
-            if (!ws.roomId) return;
-            const room = getRoom(ws.roomId);
-            if (room.gameState && room.gameState.gameStarted && ws.playerId in room.gameState.cycles) {
-                room.gameState.cycles[ws.playerId].releaseDisc();
-            }
-        } else if (data.type === 'config') {
-            if (!ws.roomId || ws.playerId !== 'player_0') return;
-            const room = getRoom(ws.roomId);
-            
-            if (!room.gameState || Object.keys(room.gameState.cycles).length === 0) {
-                room.configure(data);
-                if (room.gameState) room.gameState = null;
-            }
+        } else if (!hostPanel && room.gameState?.gameStarted) {
+            const cycle = room.gameState.cycles[ws.playerId];
+            if (!cycle) return;
+            if (data.type === 'input' && ['UP', 'DOWN', 'LEFT', 'RIGHT'].includes(data.direction)) cycle.changeDirection(data.direction);
+            else if (data.type === 'disconnect_trail') cycle.disconnectTrail();
+            else if (data.type === 'hold_disc') cycle.holdDisc();
+            else if (data.type === 'release_disc') cycle.releaseDisc();
         }
     });
 
     ws.on('close', () => {
-        if (ws.roomId && ws.playerId) {
-            const room = getRoom(ws.roomId);
+        const room = activeRooms.get(ws.roomId);
+        if (room?.hostPlaySocket === ws) {
+            room.hostPlaySocket = null;
+            if (Object.keys(room.clients).length === 0) {
+                closeRoom(room);
+            } else {
+                if (room.countdownTimer) cancelRoundStart(room, 'Play window closed. Select Start Game to try again.');
+                sendJson(room.clients.player_0, { type: 'host_play_closed' });
+            }
+            return;
+        }
+        if (room?.clients[ws.playerId] === ws) {
             const wasHost = ws.playerId === 'player_0';
             
             if (room.gameState && room.gameState.gameStarted) {
                 delete room.clients[ws.playerId];
+                if (Object.keys(room.clients).length === 0 && !room.hostPlaySocket) {
+                    closeRoom(room);
+                }
             } else {
                 delete room.clients[ws.playerId];
                 delete room.lobbyReady[ws.playerId];
+                room.playerIdsByIdentity.delete(ws.identity);
                 if (room.gameState) room.gameState.removePlayer(ws.playerId);
                 
                 if (wasHost) {
-                    if (room.gameInterval) clearInterval(room.gameInterval);
-                    activeRooms.delete(ws.roomId);
-                    Object.values(room.clients).forEach(client => {
+                    closeRoom(room);
+                    const remaining = [...Object.values(room.clients), room.hostPlaySocket].filter(Boolean);
+                    remaining.forEach(client => {
                         if (client.readyState === 1) {
                             client.send(JSON.stringify({ type: 'host_disconnected' }));
                             client.close();
@@ -1720,6 +1959,12 @@ wss.on('connection', (ws) => {
                     });
                 } else {
                     room.broadcastLobbyUpdate();
+                    if ((room.startRequested || room.countdownTimer) && Object.keys(room.clients).length < 2) {
+                        cancelRoundStart(room, 'Wait for another player to join before starting.');
+                    } else if (room.countdownTimer) {
+                        room.updateRoundPreview();
+                    }
+                    if (Object.keys(room.clients).length === 0 && !room.hostPlaySocket) closeRoom(room);
                 }
             }
         }
@@ -1729,5 +1974,4 @@ wss.on('connection', (ws) => {
 httpServer.listen(PORT, () => {
     console.log(`HTTP Server running on http://localhost:${PORT}`);
     console.log(`WebSocket Server running on ws://localhost:${PORT}/ws`);
-    console.log(`Share this URL with friends: http://YOUR_IP:${PORT}`);
 });

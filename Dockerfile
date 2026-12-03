@@ -10,9 +10,8 @@ WORKDIR /app
 # Copy package files
 COPY package*.json ./
 
-# Set npm registry mirror to avoid timeouts
-RUN npm config set registry https://registry.npmjs.org/ && \
-    npm install --production --timeout=600000
+# Install the exact production versions checked by the deployment audit.
+RUN npm ci --omit=dev --no-audit --fetch-timeout=600000
 
 # Copy application files
 COPY . .

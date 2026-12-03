@@ -128,9 +128,13 @@ index.html - Clean, single-purpose welcome screen
 
 ## Deployment Commands:
 
+Check that the dependency audit and CodeQL analysis passed for the commit you plan to deploy. Review any new CodeQL findings under the repository's Security tab. The checks run on pull requests, pushes to `main`, and manual requests.
+
+From a clean checkout of that commit, sign in with `flyctl auth login` if needed and deploy directly. Fly.io builds the Docker image and installs dependencies from `package-lock.json` on its remote builder.
+
 ```bash
 # Deploy to Fly.io
-flyctl deploy
+flyctl deploy --remote-only --app tron-game-zoom --ha=false
 
 # Check deployment
 flyctl status
