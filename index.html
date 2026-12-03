@@ -235,6 +235,8 @@
             background: #000;
             display: block;
             margin: 20px auto;
+            max-width: 100%;
+            height: auto;
         }
 
         .info-text {
@@ -249,7 +251,7 @@
             z-index: 10;
             overflow: auto;
             padding: 1rem;
-            background: rgba(0, 0, 0, 0.78);
+            background: rgba(0, 0, 0, 0.65);
         }
 
         #roundCountdown:not([hidden]) {
@@ -561,24 +563,24 @@
                 <p id="lobbyStatus" role="status"></p>
             </div>
 
-            <section id="roundCountdown" aria-labelledby="roundTipsTitle" hidden>
-                <div class="round-tips">
-                    <h2 id="roundTipsTitle">Get ready</h2>
-                    <p id="countdownSeconds" role="timer" aria-label="Seconds until the round starts">10</p>
-                    <p>Avoid hitting light trails.</p>
-                    <ul>
-                        <li><kbd>W A S D</kbd> to steer</li>
-                        <li>Hold <kbd>E</kbd>, then release to throw your disc</li>
-                        <li><kbd>Space</kbd> drops your trail for a short speed boost</li>
-                    </ul>
-                </div>
-            </section>
-
             <div id="game-container">
                 <button id="fullScreenBtn" hidden>FULL SCREEN</button>
                 <div id="timer"></div>
                 <canvas id="canvas" width="1200" height="700"></canvas>
                 <div id="scoreboard"></div>
+
+                <section id="roundCountdown" aria-labelledby="roundTipsTitle" hidden>
+                    <div class="round-tips">
+                        <h2 id="roundTipsTitle">Match starts in</h2>
+                        <p><span id="countdownSeconds" role="timer" aria-label="Seconds until the match starts">10</span> seconds</p>
+                        <p>Avoid hitting light trails.</p>
+                        <ul>
+                            <li><kbd>W A S D</kbd> to steer</li>
+                            <li>Hold <kbd>E</kbd>, then release to throw your disc</li>
+                            <li><kbd>Space</kbd> drops your trail for a short speed boost</li>
+                        </ul>
+                    </div>
+                </section>
             </div>
 
             <div id="game-over">
@@ -1118,14 +1120,29 @@
                     messageArea.textContent = data.reason;
                     joinGameBtn.disabled = false;
                     browserJoinBtn.disabled = false;
+                } else if (data.type === 'round_preview') {
+                    gameState = data.state;
+                    showGameSection('game-container');
+                    drawGame();
                 } else if (data.type === 'round_countdown') {
-                    startingRound = true;
-                    startRoundBtn.disabled = true;
-                    countdownSeconds.textContent = data.seconds;
-                    roundCountdown.hidden = false;
+                    if (hostLobby) {
+                        startingRound = true;
+                        startRoundBtn.disabled = true;
+                        hostRoundStatus.textContent = `Match starts in ${data.seconds}s.`;
+                    } else {
+                        countdownSeconds.textContent = data.seconds;
+                        if (roundCountdown.hidden) {
+                            // Paint the arena before opening the countdown over it.
+                            requestAnimationFrame(() => requestAnimationFrame(() => {
+                                if (gameState && !gameState.gameStarted) roundCountdown.hidden = false;
+                            }));
+                        }
+                    }
                 } else if (data.type === 'countdown_cancelled') {
                     startingRound = false;
                     roundCountdown.hidden = true;
+                    gameState = null;
+                    showGameSection('lobby');
                 } else if (data.type === 'start_failed') {
                     startingRound = false;
                     startRoundBtn.disabled = !data.canStart;
@@ -1139,7 +1156,6 @@
                     openPlayWindowBtn.disabled = false;
                     if (roundStarted && !roundFinished) hostRoundStatus.textContent = 'Play window closed. Reopen it to keep playing.';
                 } else if (data.type === 'round_started') {
-                    roundCountdown.hidden = true;
                     roundStarted = true;
                     lobbyPlayerLimit.disabled = true;
                     startRoundBtn.hidden = true;
@@ -1200,6 +1216,10 @@
             socket.onclose = () => {
                 if (ws !== socket || joinRejected) return;
                 roundCountdown.hidden = true;
+                if (gameState && !gameState.gameStarted) {
+                    gameState = null;
+                    showGameSection('lobby');
+                }
                 if (!joined) {
                     messageArea.textContent = 'Could not connect to the game. Try opening it again.';
                     joinGameBtn.disabled = false;
@@ -1564,7 +1584,7 @@
             }
 
             // Draw timer
-            if (gameState.gameMode === 'time') {
+            if (gameState.gameStarted && gameState.gameMode === 'time') {
                 const timeRemaining = Math.ceil(gameState.timeRemaining);
                 document.getElementById('timer').textContent = `Time: ${timeRemaining}s`;
             } else {

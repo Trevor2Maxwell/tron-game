@@ -8,7 +8,7 @@ This document contains lessons learned and troubleshooting steps for Zoom App de
 2. On the same page, enable **Zoom App SDK** and select `getAppContext`, `authorize`, `onAuthorized`, and `openUrl`. Enable **In-client OAuth** and include the Home URL in the OAuth allow list.
 3. Add the Development app from **Local Test** and open it from **Apps → My Apps** in a Zoom desktop meeting. Use a Zoom account with a test hosting entitlement.
 4. Choose a player limit and select **Create Lobby**, then **Copy Lobby Link**. Open the copied link in a separate browser window, enter a display name, and join. A browser guest can join without hosting access. The link expires when the lobby closes.
-5. With at least one guest connected, select **Start Game** in Zoom. When the host's browser play view connects, confirm it and the guest view show the controls with a synchronized 10-second countdown. Verify the arena starts moving after the countdown and the host can use **Full Screen** in the play view.
+5. With at least one guest connected, select **Start Game** in Zoom. In the host and guest play views, check that the arena loads first, then a popup over it shows the controls and the same 10-second countdown. The Zoom lobby shows the round status. Verify the arena starts moving after the countdown and the host can use **Full Screen** in the play view.
 
 For Development, set the matching `ZOOM_CLIENT_ID` and `ZOOM_CLIENT_SECRET` on Fly.io. To test the Production Beta on the same deployment, add its separate pair as `ZOOM_PRODUCTION_CLIENT_ID` and `ZOOM_PRODUCTION_CLIENT_SECRET` in Fly secrets. The server uses the pair that verifies the incoming Zoom meeting context.
 

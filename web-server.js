@@ -505,7 +505,7 @@ class GameState {
         delete this.cycles[playerId];
     }
 
-    startGame() {
+    prepareRound() {
         const actualPlayerCount = Object.keys(this.cycles).length;
         const [width, height] = MAP_SIZES[actualPlayerCount] || MAP_SIZES[2];
         this.gridWidth = width;
@@ -517,10 +517,12 @@ class GameState {
             cycle.gridHeight = height;
             cycle.resetPosition();
         }
-        
+    }
+
+    startGame() {
         this.gameStarted = true;
         this.startTime = Date.now();
-        console.log(`[SERVER] Game starting with ${actualPlayerCount} players, map size: ${width}x${height}`);
+        console.log(`[SERVER] Game starting with ${Object.keys(this.cycles).length} players, map size: ${this.gridWidth}x${this.gridHeight}`);
     }
 
     update() {
@@ -1568,8 +1570,18 @@ class GameRoom {
         return { type: 'round_countdown', seconds: this.countdownSeconds };
     }
 
+    previewMessage() {
+        return { type: 'round_preview', state: this.gameState.toJSON() };
+    }
+
+    updateRoundPreview() {
+        this.gameState.prepareRound();
+        this.broadcast(this.previewMessage());
+    }
+
     startCountdown() {
         this.countdownSeconds = 10;
+        this.updateRoundPreview();
         this.broadcast(this.countdownMessage());
         this.countdownTimer = setInterval(() => {
             this.countdownSeconds--;
@@ -1685,8 +1697,8 @@ class GameRoom {
             messageToSend = delta;
             this.previousState = JSON.parse(JSON.stringify(data));
         }
-        const recipients = Object.values(this.clients).filter(ws =>
-            data.type !== 'game_update' || ws.playerId !== 'player_0');
+        const gameViewMessage = data.type === 'game_update' || data.type === 'round_preview';
+        const recipients = Object.values(this.clients).filter(ws => !gameViewMessage || ws.playerId !== 'player_0');
         if (this.hostPlaySocket) recipients.push(this.hostPlaySocket);
         let binary;
         let json;
@@ -1793,7 +1805,10 @@ function joinHostPlayWindow(ws, data) {
     sendJson(ws, room.hostSound);
     sendJson(room.clients.player_0, { type: 'host_play_connected' });
     if (room.gameState.gameStarted) sendJson(ws, { type: 'game_update', state: room.gameState.toJSON() });
-    else if (room.countdownTimer) sendJson(ws, room.countdownMessage());
+    else if (room.countdownTimer) {
+        sendJson(ws, room.previewMessage());
+        sendJson(ws, room.countdownMessage());
+    }
     else startRequestedRound(room);
 }
 
@@ -1835,7 +1850,11 @@ function joinRoom(ws, room, data, { identity, guestSession }) {
         } else sendJson(ws, { type: 'game_update', state: room.gameState.toJSON() });
     } else {
         room.broadcastLobbyUpdate();
-        if (room.countdownTimer) sendJson(ws, room.countdownMessage());
+        if (room.countdownTimer) {
+            if (!existingPlayer) room.updateRoundPreview();
+            else if (playerId !== 'player_0') sendJson(ws, room.previewMessage());
+            sendJson(ws, room.countdownMessage());
+        }
     }
 }
 
@@ -1942,6 +1961,8 @@ wss.on('connection', (ws) => {
                     room.broadcastLobbyUpdate();
                     if ((room.startRequested || room.countdownTimer) && Object.keys(room.clients).length < 2) {
                         cancelRoundStart(room, 'Wait for another player to join before starting.');
+                    } else if (room.countdownTimer) {
+                        room.updateRoundPreview();
                     }
                     if (Object.keys(room.clients).length === 0 && !room.hostPlaySocket) closeRoom(room);
                 }
