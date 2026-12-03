@@ -4,10 +4,10 @@ This document contains lessons learned and troubleshooting steps for Zoom App de
 
 ## Test Zoom meeting invitations
 
-1. In the Development version of the Zoom app, set the HTTPS Home URL and add its hostname under **Features → Surface → Domain allow list**. The game loads scripts from `appssdk.zoom.us` and `cdn.jsdelivr.net`.
-2. On the same page, enable **Zoom App SDK** and select `getAppContext`, `sendAppInvitationToAllParticipants`, `authorize`, and `onAuthorized`. Enable **In-client OAuth** and include the Home URL in the OAuth allow list.
+1. In the Development version of the Zoom app, set the HTTPS Home URL and add its hostname under **Features → Surface → Domain allow list**. The game loads the Zoom SDK from `appssdk.zoom.us` and serves the MessagePack decoder from its own domain.
+2. On the same page, enable **Zoom App SDK** and select `getAppContext`, `sendAppInvitationToAllParticipants`, `authorize`, `onAuthorized`, and `openUrl`. Enable **In-client OAuth** and include the Home URL in the OAuth allow list.
 3. Add the Development app from **Local Test** and open it from **Apps → My Apps** in a Zoom desktop meeting. Use one Zoom account with a test hosting entitlement and another account without one. Both need access to the test version of the Zoom app.
-4. Choose two players and click **Create lobby and invite**. Accept the Zoom invitation on the second account. Confirm both players see the same lobby, the guest sees no payment prompt, and the round starts when both select **Ready**.
+4. Choose a player limit and click **Create lobby and invite**. Accept the Zoom invitation on the second account. With at least two players in the lobby, select **Start Game** in the host's Zoom panel. The host plays in a separate browser window and can select **Full Screen** there. Confirm the guests enter the round and the Zoom panel keeps the host's controls available.
 
 An installed app invitation opens the lobby. Anyone new to the app may need to authorize it in Zoom. [Zoom invitation guide](https://developers.zoom.us/docs/zoom-apps/guides/invite-participants/)
 

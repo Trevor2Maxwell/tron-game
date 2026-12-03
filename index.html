@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>TRON Light Cycles - Multiplayer Game</title>
-    <script src="https://cdn.jsdelivr.net/npm/msgpack-lite@0.1.26/dist/msgpack.min.js"></script>
+    <script src="/msgpack.min.js"></script>
     <script src="https://appssdk.zoom.us/sdk.js"></script>
     <meta name="zoom-invite-context" content="">
     <style>
@@ -314,6 +314,42 @@
             display: flex;
         }
 
+        body.host-lobby, body.host-play-window {
+            overflow-y: auto;
+        }
+
+        .host-lobby #container h1 {
+            font-size: clamp(1.6rem, 5vw, 2.5rem);
+            letter-spacing: .1em;
+        }
+
+        .host-lobby #audioControls {
+            position: static;
+            margin: 1rem auto;
+            max-width: 22rem;
+        }
+
+        .host-play-window #container h1 {
+            font-size: clamp(1.5rem, 4vw, 2.25rem);
+            margin-bottom: .25rem;
+        }
+
+        .host-play-window #canvas {
+            width: min(100%, calc((100vh - 10rem) * 1.7143));
+            height: auto;
+            margin: .5rem auto;
+        }
+
+        .host-play-window #timer, .host-play-window #scoreboard {
+            margin: .5rem 0;
+        }
+
+        #fullScreenBtn {
+            padding: .45rem .8rem;
+            font-size: .9rem;
+            margin: .25rem;
+        }
+
         #audioControl {
             background: rgba(0, 200, 255, 0.2);
             border: 2px solid #00c8ff;
@@ -430,6 +466,7 @@
                 <button id="browserJoinBtn" type="submit">JOIN LOBBY</button>
                 <p id="browserJoinStatus" role="status"></p>
             </form>
+            <p id="hostLaunchStatus" role="status" hidden></p>
         </div>
     </div>
 
@@ -484,6 +521,20 @@
                 <div class="info-text" id="lobbyReady">Ready: 0/2</div>
                 <div class="info-text" id="lobbyMode">Mode: TIME</div>
                 <button id="readyBtn">READY</button>
+                <div id="hostLobbyActions" hidden>
+                    <div class="input-group">
+                        <label for="lobbyPlayerLimit">Player limit</label>
+                        <input type="number" id="lobbyPlayerLimit" min="2" max="12" step="1" value="2">
+                    </div>
+                    <button id="startRoundBtn" disabled>START GAME</button>
+                    <button id="openPlayWindowBtn" hidden>OPEN PLAY WINDOW</button>
+                    <button id="newLobbyBtn" hidden>NEW LOBBY</button>
+                    <div id="hostPlayLinkFallback" class="input-group" hidden>
+                        <label for="hostPlayLinkField">Private host play link</label>
+                        <input id="hostPlayLinkField" type="text" readonly>
+                    </div>
+                    <p id="hostRoundStatus" role="status"></p>
+                </div>
                 <button id="inviteAgainBtn" hidden>INVITE AGAIN</button>
                 <button id="copyLobbyLinkBtn" hidden>COPY LOBBY LINK</button>
                 <div id="lobbyLinkFallback" class="input-group" hidden>
@@ -494,6 +545,7 @@
             </div>
 
             <div id="game-container">
+                <button id="fullScreenBtn" hidden>FULL SCREEN</button>
                 <div id="timer"></div>
                 <canvas id="canvas" width="1200" height="700"></canvas>
                 <div id="scoreboard"></div>
@@ -522,6 +574,11 @@
         let purchaseSessionId = null;
         let pendingSignIn = null;
         let canSendInvitations = false;
+        let canOpenHostWindow = false;
+        let hostLobby = false;
+        let roundStarted = false;
+        let startingRound = false;
+        let roundFinished = false;
         const authStatus = document.getElementById('authStatus');
         const zoomLoginBtn = document.getElementById('zoomLoginBtn');
         const joinGameBtn = document.getElementById('joinGameBtn');
@@ -534,7 +591,18 @@
         const browserJoinScreen = document.getElementById('browserJoinScreen');
         const browserJoinBtn = document.getElementById('browserJoinBtn');
         const browserJoinStatus = document.getElementById('browserJoinStatus');
-        const browserInvite = new URLSearchParams(window.location.hash.slice(1)).get('join');
+        const hostLaunchStatus = document.getElementById('hostLaunchStatus');
+        const startRoundBtn = document.getElementById('startRoundBtn');
+        const openPlayWindowBtn = document.getElementById('openPlayWindowBtn');
+        const hostRoundStatus = document.getElementById('hostRoundStatus');
+        const hostPlayLinkField = document.getElementById('hostPlayLinkField');
+        const hostPlayLinkFallback = document.getElementById('hostPlayLinkFallback');
+        const lobbyPlayerLimit = document.getElementById('lobbyPlayerLimit');
+        const readyBtn = document.getElementById('readyBtn');
+        const fullScreenBtn = document.getElementById('fullScreenBtn');
+        const launchParams = new URLSearchParams(window.location.hash.slice(1));
+        const browserInvite = launchParams.get('join');
+        const hostPlayToken = launchParams.get('play');
         const guestSessionKey = `tronGuest:${browserInvite}`;
 
         function showPurchaseButton(sessionId) {
@@ -648,7 +716,7 @@
                 const sessionId = savePurchaseSession();
                 const config = await zoomSdk.config({
                     version: '0.16',
-                    capabilities: ['getAppContext', 'sendAppInvitationToAllParticipants', 'authorize', 'onAuthorized']
+                    capabilities: ['getAppContext', 'sendAppInvitationToAllParticipants', 'authorize', 'onAuthorized', 'openUrl']
                 });
                 const launch = document.querySelector('meta[name="zoom-invite-context"]');
                 const context = launch.content || (await zoomSdk.getAppContext()).context;
@@ -666,6 +734,7 @@
 
                 const access = await response.json();
                 canSendInvitations = !config.unsupportedApis?.includes('sendAppInvitationToAllParticipants');
+                canOpenHostWindow = !config.unsupportedApis?.includes('openUrl');
                 if (access.invited || access.canRejoin) {
                     authStatus.textContent = 'Joining the lobby…';
                     connectToGame('join_lobby', { context });
@@ -713,7 +782,6 @@
         let interpolationTargets = {};
         let canvas = document.getElementById('canvas');
         let ctx = canvas.getContext('2d');
-        let useBinaryProtocol = true;
 
         // Load sprite images
         const bikeImage = new Image();
@@ -839,6 +907,18 @@
             track2.volume = masterVolume;
         }
 
+        function sendHostSound() {
+            if (hostLobby && ws?.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({ type: 'host_sound', enabled: audioEnabled, volume: Math.round(masterVolume * 100) }));
+            }
+        }
+
+        function applyHostSound({ enabled, volume }) {
+            document.getElementById('volumeSlider').value = volume;
+            updateVolume(volume);
+            if (enabled !== audioEnabled) toggleAudio();
+        }
+
         // Game mode toggle
         document.getElementById('gameMode').addEventListener('change', (e) => {
             document.getElementById('timeLimitGroup').style.display =
@@ -907,16 +987,65 @@
             }
         }
 
+        async function openHostPlay() {
+            const playUrl = hostPlayLinkField.value;
+            if (!playUrl) return;
+            if (canOpenHostWindow) {
+                try {
+                    await zoomSdk.openUrl({ url: playUrl });
+                    return;
+                } catch { /* Try a regular browser window if Zoom cannot open it. */ }
+            }
+            try { window.open(playUrl, '_blank', 'noopener,noreferrer'); } catch { /* Use the private link below. */ }
+            hostPlayLinkFallback.hidden = false;
+            hostPlayLinkField.focus();
+            hostPlayLinkField.select();
+        }
+
+        function startRound() {
+            if (!hostLobby || ws?.readyState !== WebSocket.OPEN || startRoundBtn.disabled) return;
+            startingRound = true;
+            startRoundBtn.disabled = true;
+            openPlayWindowBtn.hidden = false;
+            hostRoundStatus.textContent = 'Opening your play window…';
+            ws.send(JSON.stringify({ type: 'start_round' }));
+            if (!openPlayWindowBtn.disabled) openHostPlay();
+        }
+
+        function setHostLobby(data) {
+            hostLobby = true;
+            document.body.classList.add('host-lobby');
+            readyBtn.hidden = true;
+            const actions = document.getElementById('hostLobbyActions');
+            actions.hidden = false;
+            actions.prepend(document.getElementById('audioControls'));
+            lobbyPlayerLimit.value = data.numPlayers;
+            const playLink = new URL('/', window.location.origin);
+            playLink.hash = new URLSearchParams({ play: data.playToken }).toString();
+            hostPlayLinkField.value = playLink.href;
+        }
+
+        async function toggleFullScreen() {
+            if (musicShouldBePlaying && gameState?.gameStarted && audioEnabled && (!currentTrack || currentTrack.paused)) {
+                startGameMusic();
+            }
+            if (document.fullscreenElement) await document.exitFullscreen();
+            else await document.documentElement.requestFullscreen();
+        }
+
         function connectToGame(action, credentials, retries = 0) {
             const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
             const wsHost = window.location.hostname;
             const wsPort = window.location.port ? `:${window.location.port}` : '';
             const socket = new WebSocket(`${wsProtocol}//${wsHost}${wsPort}/ws`);
+            socket.binaryType = 'arraybuffer';
             ws = socket;
             let joined = false;
             let joinRejected = false;
             const browserGuest = action === 'join_browser_lobby';
-            const messageArea = browserGuest ? browserJoinStatus : action === 'create_lobby' ? setupStatus : authStatus;
+            const playWindow = action === 'join_host_play';
+            const messageArea = playWindow ? hostLaunchStatus : browserGuest ? browserJoinStatus :
+                action === 'create_lobby' ? setupStatus : authStatus;
 
             socket.onopen = () => {
                 const numPlayers = parseInt(document.getElementById('numPlayers').value);
@@ -926,25 +1055,16 @@
 
                 socket.send(JSON.stringify({
                     type: action,
+                    acceptsBinary: typeof window.msgpack?.decode === 'function',
                     name: document.getElementById('playerName').value.trim(),
                     settings: { numPlayers, gameMode, timeLimit, maxLives },
                     ...credentials
                 }));
             };
 
-            socket.onmessage = async (event) => {
-                let data;
-
-                // Handle both binary (msgpack) and JSON messages
-                if (event.data instanceof Blob) {
-                    const arrayBuffer = await event.data.arrayBuffer();
-                    const uint8Array = new Uint8Array(arrayBuffer);
-                    data = msgpack.decode(uint8Array);
-                } else if (typeof event.data === 'string') {
-                    data = JSON.parse(event.data);
-                } else {
-                    data = msgpack.decode(new Uint8Array(event.data));
-                }
+            socket.onmessage = (event) => {
+                const data = typeof event.data === 'string' ? JSON.parse(event.data) :
+                    window.msgpack.decode(new Uint8Array(event.data));
 
                 if (data.type === 'join_success') {
                     joined = true;
@@ -960,6 +1080,7 @@
                         link.hash = new URLSearchParams({ join: data.inviteToken }).toString();
                         lobbyLinkField.value = link.href;
                         copyLobbyLinkBtn.hidden = false;
+                        setHostLobby(data);
                     }
 
                     if (!isHost) {
@@ -976,7 +1097,14 @@
 
                     switchToGameScreen();
                     showGameSection('lobby');
-                    inviteAgainBtn.hidden = !isHost || !canSendInvitations;
+                    inviteAgainBtn.hidden = !hostLobby || !canSendInvitations;
+                    if (playWindow) {
+                        document.body.classList.add('host-play-window');
+                        readyBtn.hidden = true;
+                        document.getElementById('audioControls').classList.remove('visible');
+                        document.getElementById('lobbyPlayers').textContent = 'Waiting for the host to start the game in Zoom.';
+                        fullScreenBtn.hidden = !document.fullscreenEnabled;
+                    }
                     if (data.created) inviteMeeting();
                 } else if (data.type === 'join_failed') {
                     joinRejected = true;
@@ -993,11 +1121,38 @@
                 } else if (data.type === 'invitation_failed') {
                     inviteStatus.textContent = 'The lobby could not save the invitation. Try Invite again.';
                     inviteAgainBtn.disabled = false;
+                } else if (data.type === 'start_failed') {
+                    startingRound = false;
+                    hostRoundStatus.textContent = data.reason;
+                } else if (data.type === 'start_waiting') {
+                    hostRoundStatus.textContent = 'The game will start when your play window connects.';
+                } else if (data.type === 'host_play_connected') {
+                    openPlayWindowBtn.disabled = true;
+                    hostPlayLinkFallback.hidden = true;
+                } else if (data.type === 'host_play_closed') {
+                    openPlayWindowBtn.disabled = false;
+                    if (roundStarted && !roundFinished) hostRoundStatus.textContent = 'Play window closed. Reopen it to keep playing.';
+                } else if (data.type === 'round_started') {
+                    roundStarted = true;
+                    lobbyPlayerLimit.disabled = true;
+                    startRoundBtn.hidden = true;
+                    openPlayWindowBtn.hidden = false;
+                    inviteAgainBtn.disabled = true;
+                    copyLobbyLinkBtn.disabled = true;
+                    hostRoundStatus.textContent = 'Game in progress.';
+                } else if (data.type === 'round_finished') {
+                    roundFinished = true;
+                    hostRoundStatus.textContent = 'The round has ended.';
+                    openPlayWindowBtn.hidden = true;
+                    hostPlayLinkFallback.hidden = true;
+                    document.getElementById('newLobbyBtn').hidden = false;
+                } else if (data.type === 'host_sound') {
+                    applyHostSound(data);
                 } else if (data.type === 'host_disconnected') {
                     alert('Host disconnected. Game session ended.');
                     location.reload();
                 } else if (data.type === 'lobby_update') {
-                    updateLobby(data);
+                    if (!playWindow) updateLobby(data);
                 } else if (data.type === 'game_update') {
                     const wasStarted = gameState ? gameState.gameStarted : false;
                     const wasOver = gameState ? gameState.gameOver : false;
@@ -1030,6 +1185,7 @@
                         stopGameMusic();
                         showGameSection('game-over');
                         showGameOver();
+                        if (playWindow) document.getElementById('playAgainBtn').hidden = true;
                     }
                 }
             };
@@ -1045,6 +1201,7 @@
                     document.getElementById('readyBtn').disabled = true;
                     inviteAgainBtn.disabled = true;
                     copyLobbyLinkBtn.disabled = true;
+                    lobbyPlayerLimit.disabled = startRoundBtn.disabled = openPlayWindowBtn.disabled = true;
                 }
             };
 
@@ -1064,14 +1221,25 @@
             document.getElementById('lobbyPlayers').textContent =
                 `Players: ${data.players}/${data.max_players}${hostIndicator}`;
             document.getElementById('lobbyReady').textContent =
-                `Ready: ${data.ready_count}/${data.max_players}`;
+                `Guests ready: ${data.ready_count}/${Math.max(0, data.players - 1)}`;
             document.getElementById('lobbyMode').textContent =
                 `Mode: ${data.game_mode.toUpperCase()}`;
+            if (hostLobby) {
+                const minimum = Math.max(2, data.players);
+                lobbyPlayerLimit.min = minimum;
+                lobbyPlayerLimit.value = data.max_players;
+                startRoundBtn.disabled = data.players < 2 || roundStarted || startingRound;
+                if (!roundStarted && !startingRound) {
+                    hostRoundStatus.textContent = data.players < 2 ? 'Waiting for another player.' : 'Ready to start.';
+                }
+            }
         }
 
         function sendReady() {
             if (ws && ws.readyState === WebSocket.OPEN) {
                 ws.send(JSON.stringify({ type: 'ready' }));
+                readyBtn.disabled = true;
+                readyBtn.textContent = 'WAITING FOR HOST';
             }
         }
 
@@ -1417,17 +1585,45 @@
         requestAnimationFrame(gameLoop);
 
         // ===== INIT =====
-        document.getElementById('audioControl').addEventListener('click', toggleAudio);
-        document.getElementById('volumeSlider').addEventListener('input', event => updateVolume(event.target.value));
+        document.getElementById('audioControl').addEventListener('click', () => {
+            toggleAudio();
+            sendHostSound();
+        });
+        document.getElementById('volumeSlider').addEventListener('input', event => {
+            updateVolume(event.target.value);
+            sendHostSound();
+        });
         joinGameBtn.addEventListener('click', createLobby);
         inviteAgainBtn.addEventListener('click', inviteMeeting);
         copyLobbyLinkBtn.addEventListener('click', copyLobbyLink);
         document.getElementById('browserJoinForm').addEventListener('submit', joinFromBrowser);
-        document.getElementById('readyBtn').addEventListener('click', sendReady);
+        readyBtn.addEventListener('click', sendReady);
+        startRoundBtn.addEventListener('click', startRound);
+        openPlayWindowBtn.addEventListener('click', openHostPlay);
+        document.getElementById('newLobbyBtn').addEventListener('click', () => {
+            if (ws?.readyState !== WebSocket.OPEN) return location.reload();
+            ws.addEventListener('close', () => location.reload(), { once: true });
+            ws.send(JSON.stringify({ type: 'close_lobby' }));
+        });
+        lobbyPlayerLimit.addEventListener('change', () => {
+            if (ws?.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({ type: 'set_player_limit', limit: Number(lobbyPlayerLimit.value) }));
+            }
+        });
+        fullScreenBtn.addEventListener('click', () => toggleFullScreen().catch(console.error));
+        document.addEventListener('fullscreenchange', () => {
+            fullScreenBtn.textContent = document.fullscreenElement ? 'EXIT FULL SCREEN' : 'FULL SCREEN';
+        });
         document.getElementById('playAgainBtn').addEventListener('click', () => location.reload());
-        if (browserInvite) {
+        if (hostPlayToken || browserInvite) {
             document.getElementById('welcomeScreen').classList.remove('active');
             browserJoinScreen.classList.add('active');
+            if (hostPlayToken) {
+                document.getElementById('browserJoinForm').hidden = true;
+                hostLaunchStatus.hidden = false;
+                hostLaunchStatus.textContent = 'Connecting to your game…';
+                connectToGame('join_host_play', { playToken: hostPlayToken });
+            }
         } else {
             openZoomGame();
         }

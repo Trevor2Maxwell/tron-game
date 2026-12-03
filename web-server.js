@@ -510,6 +510,7 @@ class GameState {
         const [width, height] = MAP_SIZES[actualPlayerCount] || MAP_SIZES[2];
         this.gridWidth = width;
         this.gridHeight = height;
+        this.maxWalls = 3 + actualPlayerCount * 2;
         
         for (const cycle of Object.values(this.cycles)) {
             cycle.gridWidth = width;
@@ -1403,6 +1404,7 @@ function handleOAuthRoutes(req, res) {
 }
 
 const publicFiles = new Map([
+    ['msgpack.min.js', 'application/javascript; charset=utf-8'],
     ['index.html', 'text/html; charset=utf-8'],
     ['privacy.html', 'text/html; charset=utf-8'],
     ['tos.html', 'text/html; charset=utf-8'],
@@ -1427,7 +1429,7 @@ function serveHtml(res, content, host, meetingLaunch) {
         "default-src 'self'",
         "base-uri 'none'",
         "object-src 'none'",
-        `script-src 'self' 'nonce-${nonce}' https://appssdk.zoom.us https://cdn.jsdelivr.net https://js.stripe.com`,
+        `script-src 'self' 'nonce-${nonce}' https://appssdk.zoom.us https://js.stripe.com`,
         "style-src 'self' 'unsafe-inline'",
         "img-src 'self' data:",
         "frame-src https://js.stripe.com https://hooks.stripe.com",
@@ -1493,7 +1495,9 @@ const httpServer = http.createServer((req, res) => {
         return;
     }
 
-    fs.readFile(path.join(__dirname, filename), (error, content) => {
+    const filePath = filename === 'msgpack.min.js'
+        ? require.resolve('msgpack-lite/dist/msgpack.min.js') : path.join(__dirname, filename);
+    fs.readFile(filePath, (error, content) => {
         if (error) {
             if (error.code === 'ENOENT') {
                 res.writeHead(404);
@@ -1526,13 +1530,16 @@ class GameRoom {
         this.nextPlayerNumber = 0;
         this.invitationIds = new Map();
         this.browserInviteToken = crypto.randomBytes(24).toString('base64url');
+        this.hostPlayToken = crypto.randomBytes(24).toString('base64url');
+        this.hostPlaySocket = null;
+        this.startRequested = false;
+        this.hostSound = { type: 'host_sound', enabled: true, volume: 100 };
         this.numPlayers = 2;
         this.gameMode = 'time';
         this.timeLimit = 300;
         this.maxLives = 5;
         this.gameInterval = null;
         this.previousState = null;
-        this.useBinaryProtocol = true;
     }
 
     configure(settings) {
@@ -1564,6 +1571,8 @@ class GameRoom {
     startGame() {
         if (this.gameState) {
             this.gameState.startGame();
+            sendJson(this.clients.player_0, { type: 'round_started' });
+            this.broadcast({ type: 'game_update', state: this.gameState.toJSON() });
             this.gameInterval = setInterval(() => {
                 if (!this.gameState) {
                     clearInterval(this.gameInterval);
@@ -1580,6 +1589,8 @@ class GameRoom {
                     this.gameInterval = null;
                     this.gameState = null;
                     browserInvites.delete(this.browserInviteToken);
+                    hostPlayLinks.delete(this.hostPlayToken);
+                    sendJson(this.clients.player_0, { type: 'round_finished' });
                 }
             }, 1000 / 15);
         }
@@ -1654,27 +1665,32 @@ class GameRoom {
             messageToSend = delta;
             this.previousState = JSON.parse(JSON.stringify(data));
         }
-        let message;
-        if (this.useBinaryProtocol && data.type === 'game_update') {
-            message = msgpack.encode(messageToSend);
-        } else {
-            message = JSON.stringify(messageToSend);
-        }
-        for (const ws of Object.values(this.clients)) {
-            if (ws.readyState === WebSocket.OPEN) {
-                ws.send(message);
-            }
+        const recipients = Object.values(this.clients).filter(ws =>
+            data.type !== 'game_update' || ws.playerId !== 'player_0');
+        if (this.hostPlaySocket) recipients.push(this.hostPlaySocket);
+        let binary;
+        let json;
+        for (const ws of recipients) {
+            if (ws.readyState !== WebSocket.OPEN) continue;
+            if (ws.acceptsBinary && data.type === 'game_update') ws.send(binary ??= msgpack.encode(messageToSend));
+            else ws.send(json ??= JSON.stringify(messageToSend));
         }
     }
 }
 
 const activeRooms = new Map();
 const browserInvites = new Map();
+const hostPlayLinks = new Map();
+
+function sendJson(ws, message) {
+    if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(message));
+}
 
 function closeRoom(room) {
     clearInterval(room.gameInterval);
     activeRooms.delete(room.id);
     browserInvites.delete(room.browserInviteToken);
+    hostPlayLinks.delete(room.hostPlayToken);
 }
 
 function rejectJoin(ws, reason, retry = false) {
@@ -1697,6 +1713,7 @@ function joinZoomLobby(ws, data) {
         room.gameState = new GameState(room.numPlayers, room.gameMode, room.timeLimit, room.maxLives);
         activeRooms.set(meeting.meetingId, room);
         browserInvites.set(room.browserInviteToken, room);
+        hostPlayLinks.set(room.hostPlayToken, room);
     } else if (!room?.playerIdsByIdentity.has(identity)) {
         if (data.type === 'create_lobby') return rejectJoin(ws, 'There is already a lobby in this meeting.');
         if (!meeting.invitationId) return rejectJoin(ws, 'Open the game from the host’s Zoom invitation.');
@@ -1724,6 +1741,36 @@ function joinBrowserLobby(ws, data) {
     joinRoom(ws, room, data, { identity: `browser:${guestSession}`, guestSession });
 }
 
+function startRequestedRound(room) {
+    if (!room.startRequested || room.gameState.gameStarted) return;
+    const hostPanel = room.clients.player_0;
+    if (Object.keys(room.clients).length < 2) {
+        room.startRequested = false;
+        sendJson(hostPanel, { type: 'start_failed', reason: 'Wait for at least one other player to join.' });
+    } else if (room.hostPlaySocket?.readyState === WebSocket.OPEN) {
+        room.startRequested = false;
+        room.startGame();
+    } else {
+        sendJson(hostPanel, { type: 'start_waiting' });
+    }
+}
+
+function joinHostPlayWindow(ws, data) {
+    const room = hostPlayLinks.get(data.playToken);
+    if (!room?.gameState) return rejectJoin(ws, 'This play window has expired. Start a new game in Zoom.');
+    const previousSocket = room.hostPlaySocket;
+    room.hostPlaySocket = ws;
+    ws.roomId = room.id;
+    ws.playerId = 'player_0';
+    ws.acceptsBinary = data.acceptsBinary === true;
+    previousSocket?.close();
+    sendJson(ws, { type: 'join_success', playerId: ws.playerId, isHost: true });
+    sendJson(ws, room.hostSound);
+    sendJson(room.clients.player_0, { type: 'host_play_connected' });
+    if (room.gameState.gameStarted) sendJson(ws, { type: 'game_update', state: room.gameState.toJSON() });
+    else startRequestedRound(room);
+}
+
 function joinRoom(ws, room, data, { identity, creating = false, guestSession }) {
     if (!room.gameState) return rejectJoin(ws, 'The round has ended. Ask the host to start a new lobby.');
 
@@ -1742,18 +1789,24 @@ function joinRoom(ws, room, data, { identity, creating = false, guestSession }) 
     ws.roomId = room.id;
     ws.identity = identity;
     ws.playerId = playerId;
+    ws.acceptsBinary = data.acceptsBinary === true;
     room.clients[playerId] = ws;
     if (previousSocket) previousSocket.close();
 
     ws.send(JSON.stringify({
         type: 'join_success', playerId, isHost: playerId === 'player_0', created: creating,
         inviteToken: playerId === 'player_0' ? room.browserInviteToken : undefined,
+        playToken: playerId === 'player_0' ? room.hostPlayToken : undefined,
         guestSession,
         numPlayers: room.numPlayers, gameMode: room.gameMode,
         timeLimit: room.timeLimit, maxLives: room.maxLives
     }));
+    if (playerId === 'player_0') sendJson(ws, room.hostSound);
     if (room.gameState.gameStarted) {
-        ws.send(JSON.stringify({ type: 'game_update', state: room.gameState.toJSON() }));
+        if (playerId === 'player_0') {
+            sendJson(ws, { type: 'round_started' });
+            if (room.hostPlaySocket) sendJson(ws, { type: 'host_play_connected' });
+        } else sendJson(ws, { type: 'game_update', state: room.gameState.toJSON() });
     } else {
         room.broadcastLobbyUpdate();
     }
@@ -1776,15 +1829,20 @@ wss.on('connection', (ws) => {
             if (!ws.roomId) joinBrowserLobby(ws, data);
             return;
         }
+        if (data.type === 'join_host_play') {
+            if (!ws.roomId) joinHostPlayWindow(ws, data);
+            return;
+        }
         if (data.type === 'join') {
             return rejectJoin(ws, 'Refresh the game and open it from Apps inside a Zoom meeting.');
         }
 
         const room = activeRooms.get(ws.roomId);
-        if (room?.clients[ws.playerId] !== ws) return;
+        if (!room || (room.clients[ws.playerId] !== ws && room.hostPlaySocket !== ws)) return;
+        const hostPanel = room.clients.player_0 === ws;
 
         if (data.type === 'register_invitation') {
-            if (ws.playerId !== 'player_0' || !room.gameState || room.gameState.gameStarted ||
+            if (!hostPanel || !room.gameState || room.gameState.gameStarted ||
                 !validId(data.invitationId)) {
                 ws.send(JSON.stringify({ type: 'invitation_failed' }));
                 return;
@@ -1796,44 +1854,55 @@ wss.on('connection', (ws) => {
             if (room.invitationIds.size >= 20) room.invitationIds.delete(room.invitationIds.keys().next().value);
             room.invitationIds.set(data.invitationId, now + 5 * 60 * 1000);
             ws.send(JSON.stringify({ type: 'invitation_registered' }));
+        } else if (data.type === 'start_round') {
+            if (!hostPanel || !room.gameState || room.gameState.gameStarted) return;
+            room.startRequested = true;
+            startRequestedRound(room);
+        } else if (data.type === 'set_player_limit') {
+            if (!hostPanel || !room.gameState || room.gameState.gameStarted) return;
+            if (Number.isInteger(data.limit) && data.limit >= Math.max(2, Object.keys(room.clients).length) && data.limit <= 12) {
+                room.numPlayers = data.limit;
+                room.gameState.numPlayers = data.limit;
+            }
+            room.broadcastLobbyUpdate();
+        } else if (data.type === 'close_lobby') {
+            if (!hostPanel || room.gameState) return;
+            closeRoom(room);
+            for (const client of Object.values(room.clients)) client.close();
+            room.hostPlaySocket?.close();
+        } else if (data.type === 'host_sound') {
+            if (!hostPanel || typeof data.enabled !== 'boolean' || !Number.isInteger(data.volume) ||
+                data.volume < 0 || data.volume > 100) return;
+            room.hostSound = { type: 'host_sound', enabled: data.enabled, volume: data.volume };
+            sendJson(room.hostPlaySocket, room.hostSound);
         } else if (data.type === 'ready') {
-            if (!room.gameState || room.gameState.gameStarted) return;
+            if (ws.playerId === 'player_0' || !room.gameState || room.gameState.gameStarted) return;
             room.lobbyReady[ws.playerId] = true;
             room.broadcastLobbyUpdate();
-
-            if (Object.values(room.lobbyReady).every(r => r) && Object.keys(room.lobbyReady).length === room.numPlayers) {
-                room.startGame();
-            }
-        } else if (data.type === 'input') {
-            if (room.gameState && room.gameState.gameStarted && ws.playerId in room.gameState.cycles) {
-                const validDirections = ['UP', 'DOWN', 'LEFT', 'RIGHT'];
-                if (validDirections.includes(data.direction)) {
-                    room.gameState.cycles[ws.playerId].changeDirection(data.direction);
-                }
-            }
-        } else if (data.type === 'disconnect_trail') {
-            if (room.gameState && room.gameState.gameStarted && ws.playerId in room.gameState.cycles) {
-                room.gameState.cycles[ws.playerId].disconnectTrail();
-            }
-        } else if (data.type === 'hold_disc') {
-            if (room.gameState && room.gameState.gameStarted && ws.playerId in room.gameState.cycles) {
-                room.gameState.cycles[ws.playerId].holdDisc();
-            }
-        } else if (data.type === 'release_disc') {
-            if (room.gameState && room.gameState.gameStarted && ws.playerId in room.gameState.cycles) {
-                room.gameState.cycles[ws.playerId].releaseDisc();
-            }
+        } else if (!hostPanel && room.gameState?.gameStarted) {
+            const cycle = room.gameState.cycles[ws.playerId];
+            if (!cycle) return;
+            if (data.type === 'input' && ['UP', 'DOWN', 'LEFT', 'RIGHT'].includes(data.direction)) cycle.changeDirection(data.direction);
+            else if (data.type === 'disconnect_trail') cycle.disconnectTrail();
+            else if (data.type === 'hold_disc') cycle.holdDisc();
+            else if (data.type === 'release_disc') cycle.releaseDisc();
         }
     });
 
     ws.on('close', () => {
         const room = activeRooms.get(ws.roomId);
+        if (room?.hostPlaySocket === ws) {
+            room.hostPlaySocket = null;
+            if (Object.keys(room.clients).length === 0) closeRoom(room);
+            else sendJson(room.clients.player_0, { type: 'host_play_closed' });
+            return;
+        }
         if (room?.clients[ws.playerId] === ws) {
             const wasHost = ws.playerId === 'player_0';
             
             if (room.gameState && room.gameState.gameStarted) {
                 delete room.clients[ws.playerId];
-                if (Object.keys(room.clients).length === 0) {
+                if (Object.keys(room.clients).length === 0 && !room.hostPlaySocket) {
                     closeRoom(room);
                 }
             } else {
@@ -1844,7 +1913,8 @@ wss.on('connection', (ws) => {
                 
                 if (wasHost) {
                     closeRoom(room);
-                    Object.values(room.clients).forEach(client => {
+                    const remaining = [...Object.values(room.clients), room.hostPlaySocket].filter(Boolean);
+                    remaining.forEach(client => {
                         if (client.readyState === 1) {
                             client.send(JSON.stringify({ type: 'host_disconnected' }));
                             client.close();
@@ -1852,7 +1922,7 @@ wss.on('connection', (ws) => {
                     });
                 } else {
                     room.broadcastLobbyUpdate();
-                    if (Object.keys(room.clients).length === 0) closeRoom(room);
+                    if (Object.keys(room.clients).length === 0 && !room.hostPlaySocket) closeRoom(room);
                 }
             }
         }
