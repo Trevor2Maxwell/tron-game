@@ -2,6 +2,21 @@
 
 This document contains lessons learned and troubleshooting steps for Zoom App development to speed up future projects.
 
+## Test Zoom meeting invitations
+
+1. In the Development version of the Zoom app, set the HTTPS Home URL and add its hostname under **Features → Surface → Domain allow list**. The game loads the Zoom SDK from `appssdk.zoom.us` and serves the MessagePack decoder from its own domain.
+2. On the same page, enable **Zoom App SDK** and select `getAppContext`, `sendAppInvitationToAllParticipants`, `authorize`, `onAuthorized`, and `openUrl`. Enable **In-client OAuth** and include the Home URL in the OAuth allow list.
+3. Add the Development app from **Local Test** and open it from **Apps → My Apps** in a Zoom desktop meeting. Use one Zoom account with a test hosting entitlement and another account without one. Both need access to the test version of the Zoom app.
+4. Choose a player limit and click **Create lobby and invite**. Accept the Zoom invitation on the second account. With at least two players in the lobby, select **Start Game** in the host's Zoom panel. The host plays in a separate browser window and can select **Full Screen** there. Confirm the guests enter the round and the Zoom panel keeps the host's controls available.
+
+An installed app invitation opens the lobby. Anyone new to the app may need to authorize it in Zoom. [Zoom invitation guide](https://developers.zoom.us/docs/zoom-apps/guides/invite-participants/)
+
+To test browser guests, create a lobby in Zoom and select **Copy lobby link**. Open it in a separate browser window, enter a display name, and join. Both kinds of invitees use the same player limit. New guests can join before the round starts, and the link expires when the lobby closes.
+
+For Development, set the matching `ZOOM_CLIENT_ID` and `ZOOM_CLIENT_SECRET` on Fly.io. To test the Production Beta on the same deployment, add its separate pair as `ZOOM_PRODUCTION_CLIENT_ID` and `ZOOM_PRODUCTION_CLIENT_SECRET` in Fly secrets. The server uses the pair that verifies the incoming Zoom meeting context.
+
+A host with a paid license opens the setup screen directly. An unpaid host can select **Sign in to host**, complete authorization in the Zoom panel, and open the existing Stripe checkout. The server uses the Zoom profile to create a session and discards the tokens from this in-client sign-in. [Zoom in-client OAuth guide](https://developers.zoom.us/docs/zoom-apps/authentication/#implement-in-client-oauth)
+
 ## 🚨 Critical OAuth Fixes Applied
 
 ### URL Parsing Issue
