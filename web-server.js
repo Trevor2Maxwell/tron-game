@@ -6,7 +6,7 @@ const msgpack = require('msgpack-lite');
 const Database = require('better-sqlite3');
 const stripe = require('stripe')(process.env.STRIPE_API_SECRET);
 const crypto = require('crypto');
-const { readZoomMeeting, validId } = require('./zoom-meeting');
+const { readZoomMeeting } = require('./zoom-meeting');
 const { createZoomClientAuth, getZoomProfile } = require('./zoom-client-auth');
 require('dotenv').config();
 
@@ -1419,7 +1419,7 @@ const publicFiles = new Map([
     ['Crashing.mp3', 'audio/mpeg']
 ]);
 
-function serveHtml(res, content, host, meetingLaunch) {
+function serveHtml(res, content, host) {
     const nonce = crypto.randomBytes(18).toString('base64');
     const connectSources = ["'self'", 'https://api.stripe.com', 'https://r.stripe.com'];
     if (/^[a-z0-9.\-:[\]]+$/i.test(host)) {
@@ -1436,8 +1436,7 @@ function serveHtml(res, content, host, meetingLaunch) {
         `connect-src ${connectSources.join(' ')}`
     ].join('; '));
     return content.toString('utf8')
-        .replace('<script nonce="{{CSP_NONCE}}">', `<script nonce="${nonce}">`)
-        .replace('name="zoom-invite-context" content=""', `name="zoom-invite-context" content="${meetingLaunch}"`);
+        .replace('<script nonce="{{CSP_NONCE}}">', `<script nonce="${nonce}">`);
 }
 
 const httpServer = http.createServer((req, res) => {
@@ -1468,7 +1467,6 @@ const httpServer = http.createServer((req, res) => {
             ? validateSession(sessionId) : null;
         res.end(JSON.stringify({
             canHost: Boolean(paidHost.get(meeting.userId)),
-            invited: Boolean(meeting.invitationId),
             canRejoin: Boolean(room?.playerIdsByIdentity.has(`zoom:${meeting.userId}`)),
             signedIn: session?.zoom_user_id === meeting.userId
         }));
@@ -1508,11 +1506,8 @@ const httpServer = http.createServer((req, res) => {
             }
             return;
         }
-        const contextHeader = req.headers['x-zoom-app-context'];
-        const meetingLaunch = filename === 'index.html' &&
-            verifyZoomLaunch(contextHeader)?.meeting.invitationId ? contextHeader : '';
         if (filename === 'index.html') res.setHeader('Cache-Control', 'no-store');
-        const body = contentType.startsWith('text/html') ? serveHtml(res, content, parsedUrl.host, meetingLaunch) : content;
+        const body = contentType.startsWith('text/html') ? serveHtml(res, content, parsedUrl.host) : content;
         res.writeHead(200, { 'Content-Type': contentType });
         res.end(req.method === 'HEAD' ? undefined : body);
     });
@@ -1528,11 +1523,12 @@ class GameRoom {
         this.lobbyReady = {}; // playerId -> boolean
         this.playerIdsByIdentity = new Map();
         this.nextPlayerNumber = 0;
-        this.invitationIds = new Map();
         this.browserInviteToken = crypto.randomBytes(24).toString('base64url');
         this.hostPlayToken = crypto.randomBytes(24).toString('base64url');
         this.hostPlaySocket = null;
         this.startRequested = false;
+        this.countdownSeconds = 0;
+        this.countdownTimer = null;
         this.hostSound = { type: 'host_sound', enabled: true, volume: 100 };
         this.numPlayers = 2;
         this.gameMode = 'time';
@@ -1566,6 +1562,30 @@ class GameRoom {
             game_mode: this.gameMode
         };
         this.broadcast(lobbyData);
+    }
+
+    countdownMessage() {
+        return { type: 'round_countdown', seconds: this.countdownSeconds };
+    }
+
+    startCountdown() {
+        this.countdownSeconds = 10;
+        this.broadcast(this.countdownMessage());
+        this.countdownTimer = setInterval(() => {
+            this.countdownSeconds--;
+            if (this.countdownSeconds === 0) {
+                this.clearCountdown();
+                this.startGame();
+            } else {
+                this.broadcast(this.countdownMessage());
+            }
+        }, 1000);
+    }
+
+    clearCountdown() {
+        clearInterval(this.countdownTimer);
+        this.countdownTimer = null;
+        this.countdownSeconds = 0;
     }
 
     startGame() {
@@ -1687,14 +1707,15 @@ function sendJson(ws, message) {
 }
 
 function closeRoom(room) {
+    room.clearCountdown();
     clearInterval(room.gameInterval);
     activeRooms.delete(room.id);
     browserInvites.delete(room.browserInviteToken);
     hostPlayLinks.delete(room.hostPlayToken);
 }
 
-function rejectJoin(ws, reason, retry = false) {
-    ws.send(JSON.stringify({ type: 'join_failed', reason, retry }));
+function rejectJoin(ws, reason) {
+    ws.send(JSON.stringify({ type: 'join_failed', reason }));
     ws.close();
 }
 
@@ -1716,14 +1737,10 @@ function joinZoomLobby(ws, data) {
         hostPlayLinks.set(room.hostPlayToken, room);
     } else if (!room?.playerIdsByIdentity.has(identity)) {
         if (data.type === 'create_lobby') return rejectJoin(ws, 'There is already a lobby in this meeting.');
-        if (!meeting.invitationId) return rejectJoin(ws, 'Open the game from the host’s Zoom invitation.');
-        if (!room?.gameState || (room.invitationIds.get(meeting.invitationId) || 0) <= Date.now()) {
-            return rejectJoin(ws, 'This invitation is unavailable. Ask the host to invite you again.', true);
-        }
-        if (room.gameState.gameStarted) return rejectJoin(ws, 'The round has already started.');
+        return rejectJoin(ws, 'Open the host’s lobby link to join.');
     }
 
-    joinRoom(ws, room, data, { identity, creating });
+    joinRoom(ws, room, data, { identity });
 }
 
 function joinBrowserLobby(ws, data) {
@@ -1741,15 +1758,23 @@ function joinBrowserLobby(ws, data) {
     joinRoom(ws, room, data, { identity: `browser:${guestSession}`, guestSession });
 }
 
+function cancelRoundStart(room, reason) {
+    room.startRequested = false;
+    if (room.countdownTimer) {
+        room.clearCountdown();
+        room.broadcast({ type: 'countdown_cancelled' });
+    }
+    sendJson(room.clients.player_0, { type: 'start_failed', reason, canStart: Object.keys(room.clients).length >= 2 });
+}
+
 function startRequestedRound(room) {
-    if (!room.startRequested || room.gameState.gameStarted) return;
+    if (!room.startRequested || room.countdownTimer || room.gameState.gameStarted) return;
     const hostPanel = room.clients.player_0;
     if (Object.keys(room.clients).length < 2) {
-        room.startRequested = false;
-        sendJson(hostPanel, { type: 'start_failed', reason: 'Wait for at least one other player to join.' });
+        cancelRoundStart(room, 'Wait for at least one other player to join.');
     } else if (room.hostPlaySocket?.readyState === WebSocket.OPEN) {
         room.startRequested = false;
-        room.startGame();
+        room.startCountdown();
     } else {
         sendJson(hostPanel, { type: 'start_waiting' });
     }
@@ -1768,10 +1793,11 @@ function joinHostPlayWindow(ws, data) {
     sendJson(ws, room.hostSound);
     sendJson(room.clients.player_0, { type: 'host_play_connected' });
     if (room.gameState.gameStarted) sendJson(ws, { type: 'game_update', state: room.gameState.toJSON() });
+    else if (room.countdownTimer) sendJson(ws, room.countdownMessage());
     else startRequestedRound(room);
 }
 
-function joinRoom(ws, room, data, { identity, creating = false, guestSession }) {
+function joinRoom(ws, room, data, { identity, guestSession }) {
     if (!room.gameState) return rejectJoin(ws, 'The round has ended. Ask the host to start a new lobby.');
 
     const existingPlayer = room.playerIdsByIdentity.get(identity);
@@ -1794,7 +1820,7 @@ function joinRoom(ws, room, data, { identity, creating = false, guestSession }) 
     if (previousSocket) previousSocket.close();
 
     ws.send(JSON.stringify({
-        type: 'join_success', playerId, isHost: playerId === 'player_0', created: creating,
+        type: 'join_success', playerId, isHost: playerId === 'player_0',
         inviteToken: playerId === 'player_0' ? room.browserInviteToken : undefined,
         playToken: playerId === 'player_0' ? room.hostPlayToken : undefined,
         guestSession,
@@ -1809,6 +1835,7 @@ function joinRoom(ws, room, data, { identity, creating = false, guestSession }) 
         } else sendJson(ws, { type: 'game_update', state: room.gameState.toJSON() });
     } else {
         room.broadcastLobbyUpdate();
+        if (room.countdownTimer) sendJson(ws, room.countdownMessage());
     }
 }
 
@@ -1841,21 +1868,8 @@ wss.on('connection', (ws) => {
         if (!room || (room.clients[ws.playerId] !== ws && room.hostPlaySocket !== ws)) return;
         const hostPanel = room.clients.player_0 === ws;
 
-        if (data.type === 'register_invitation') {
-            if (!hostPanel || !room.gameState || room.gameState.gameStarted ||
-                !validId(data.invitationId)) {
-                ws.send(JSON.stringify({ type: 'invitation_failed' }));
-                return;
-            }
-            const now = Date.now();
-            for (const [id, expiresAt] of room.invitationIds) {
-                if (expiresAt <= now) room.invitationIds.delete(id);
-            }
-            if (room.invitationIds.size >= 20) room.invitationIds.delete(room.invitationIds.keys().next().value);
-            room.invitationIds.set(data.invitationId, now + 5 * 60 * 1000);
-            ws.send(JSON.stringify({ type: 'invitation_registered' }));
-        } else if (data.type === 'start_round') {
-            if (!hostPanel || !room.gameState || room.gameState.gameStarted) return;
+        if (data.type === 'start_round') {
+            if (!hostPanel || !room.gameState || room.countdownTimer || room.gameState.gameStarted) return;
             room.startRequested = true;
             startRequestedRound(room);
         } else if (data.type === 'set_player_limit') {
@@ -1893,8 +1907,12 @@ wss.on('connection', (ws) => {
         const room = activeRooms.get(ws.roomId);
         if (room?.hostPlaySocket === ws) {
             room.hostPlaySocket = null;
-            if (Object.keys(room.clients).length === 0) closeRoom(room);
-            else sendJson(room.clients.player_0, { type: 'host_play_closed' });
+            if (Object.keys(room.clients).length === 0) {
+                closeRoom(room);
+            } else {
+                if (room.countdownTimer) cancelRoundStart(room, 'Play window closed. Select Start Game to try again.');
+                sendJson(room.clients.player_0, { type: 'host_play_closed' });
+            }
             return;
         }
         if (room?.clients[ws.playerId] === ws) {
@@ -1922,6 +1940,9 @@ wss.on('connection', (ws) => {
                     });
                 } else {
                     room.broadcastLobbyUpdate();
+                    if ((room.startRequested || room.countdownTimer) && Object.keys(room.clients).length < 2) {
+                        cancelRoundStart(room, 'Wait for another player to join before starting.');
+                    }
                     if (Object.keys(room.clients).length === 0 && !room.hostPlaySocket) closeRoom(room);
                 }
             }

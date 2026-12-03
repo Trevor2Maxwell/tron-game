@@ -6,7 +6,6 @@
     <title>TRON Light Cycles - Multiplayer Game</title>
     <script src="/msgpack.min.js"></script>
     <script src="https://appssdk.zoom.us/sdk.js"></script>
-    <meta name="zoom-invite-context" content="">
     <style>
         * {
             margin: 0;
@@ -144,6 +143,8 @@
         }
         #gameScreen.active {
             display: block !important;
+            max-height: 100vh;
+            overflow: auto;
         }
 
         #container {
@@ -155,10 +156,10 @@
         }
 
         #container h1 {
-            font-size: 3em;
+            font-size: clamp(1.4rem, 5vw, 3rem);
             text-shadow: 0 0 20px #00ffff, 0 0 40px #00ffff;
-            margin-bottom: 30px;
-            letter-spacing: 8px;
+            margin-bottom: 20px;
+            letter-spacing: clamp(2px, 0.8vw, 8px);
         }
 
         #menu, #lobby, #game-container, #game-over {
@@ -242,12 +243,48 @@
             color: #64c8ff;
         }
 
-        .instructions {
-            margin: 30px auto;
-            max-width: 600px;
-            font-size: 0.9em;
-            color: #64c8ff;
-            line-height: 1.8;
+        #roundCountdown {
+            position: fixed;
+            inset: 0;
+            z-index: 10;
+            overflow: auto;
+            padding: 1rem;
+            background: rgba(0, 0, 0, 0.78);
+        }
+
+        #roundCountdown:not([hidden]) {
+            display: grid;
+            place-items: center;
+        }
+
+        .round-tips {
+            width: min(100%, 25rem);
+            padding: clamp(1rem, 5vw, 1.75rem);
+            border: 2px solid #00c8ff;
+            background: #06141e;
+            box-shadow: 0 0 24px rgba(0, 200, 255, 0.3);
+        }
+
+        #countdownSeconds {
+            font-size: clamp(2.5rem, 10vw, 4rem);
+            font-weight: bold;
+            line-height: 1;
+            margin: 0.5rem 0 1rem;
+        }
+
+        .round-tips ul {
+            display: grid;
+            gap: 0.5rem;
+            padding-left: 1.25rem;
+            margin-top: 0.75rem;
+            text-align: left;
+            line-height: 1.4;
+            color: #b9eaff;
+        }
+
+        .round-tips kbd {
+            color: #00ffff;
+            font-weight: bold;
         }
 
         #scoreboard {
@@ -297,17 +334,12 @@
         }
 
         #audioControls {
-            position: fixed;
-            top: 20px;
-            right: 20px;
-            background: rgba(0, 0, 0, 0.8);
-            border: 2px solid #00c8ff;
-            padding: 15px;
-            z-index: 1000;
-            display: none; /* Hidden until game screen */
-            flex-direction: column;
-            gap: 10px;
-            min-width: 200px;
+            display: none;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 8px 16px;
+            max-width: 500px;
+            margin: 0 auto 16px;
         }
 
         #audioControls.visible {
@@ -321,12 +353,6 @@
         .host-lobby #container h1 {
             font-size: clamp(1.6rem, 5vw, 2.5rem);
             letter-spacing: .1em;
-        }
-
-        .host-lobby #audioControls {
-            position: static;
-            margin: 1rem auto;
-            max-width: 22rem;
         }
 
         .host-play-window #container h1 {
@@ -351,43 +377,43 @@
         }
 
         #audioControl {
-            background: rgba(0, 200, 255, 0.2);
-            border: 2px solid #00c8ff;
-            color: #00ffff;
-            padding: 10px 20px;
-            cursor: pointer;
-            font-family: 'Courier New', monospace;
-            font-size: 1em;
-            width: 100%;
-        }
-
-        #audioControl:hover {
-            background: rgba(0, 255, 255, 0.3);
-            box-shadow: 0 0 15px rgba(0, 255, 255, 0.6);
+            min-width: 8rem;
+            margin: 0;
+            padding: 8px 12px;
+            font-size: 0.9rem;
+            letter-spacing: 0.08em;
         }
 
         .volume-control {
             display: flex;
             align-items: center;
+            flex: 1 1 10rem;
+            min-width: 0;
             gap: 10px;
-            color: #00ffff;
-            font-family: 'Courier New', monospace;
             font-size: 0.9em;
         }
 
         .volume-control label {
             margin: 0;
-            font-size: 0.9em;
+            font-size: inherit;
         }
 
         #volumeSlider {
             flex: 1;
+            width: auto;
+            min-width: 0;
+            padding: 0;
+            border: 0;
             -webkit-appearance: none;
             appearance: none;
             height: 6px;
             background: rgba(0, 200, 255, 0.3);
-            outline: none;
             border-radius: 3px;
+        }
+
+        #volumeSlider:focus-visible {
+            outline: 2px solid #00ffff;
+            outline-offset: 4px;
         }
 
         #volumeSlider::-webkit-slider-thumb {
@@ -412,23 +438,13 @@
         }
 
         #volumeValue {
-            min-width: 35px;
+            min-width: 4ch;
             text-align: right;
         }
     </style>
 </head>
 <body>
     <div class="grid-bg"></div>
-
-    <!-- Audio Controls (shown on game screen) -->
-    <div id="audioControls">
-        <button id="audioControl">&#x1F508; SOUND ON</button>
-        <div class="volume-control">
-            <label>&#x1F50A;</label>
-            <input type="range" id="volumeSlider" min="0" max="100" value="100">
-            <span id="volumeValue">100%</span>
-        </div>
-    </div>
 
     <!-- ===== WELCOME SCREEN (Auth + Payment Gate) ===== -->
     <div id="welcomeScreen" class="screen active">
@@ -475,6 +491,15 @@
         <div id="container">
             <h1>TRON LIGHT CYCLES</h1>
 
+            <div id="audioControls">
+                <button id="audioControl">SOUND ON</button>
+                <div class="volume-control">
+                    <label for="volumeSlider">Volume</label>
+                    <input type="range" id="volumeSlider" min="0" max="100" value="100">
+                    <span id="volumeValue">100%</span>
+                </div>
+            </div>
+
             <div id="menu" class="active">
                 <div class="input-group">
                     <label for="playerName">Player Name</label>
@@ -505,14 +530,7 @@
                     <input type="number" id="maxLives" min="1" max="10" value="5">
                 </div>
 
-                <div class="instructions">
-                    <p><strong>Controls:</strong> W (Up) | A (Left) | S (Down) | D (Right) | SPACE (Disconnect Trail) | E (Throw Disc)</p>
-                    <p><strong>Rules:</strong> Drive your light cycle and avoid hitting any trail.</p>
-                    <p><strong>Trail Mechanic:</strong> Disconnect with SPACE BAR for a small boost.</p>
-                    <p><strong>Disc Mechanic:</strong> HOLD E to hold disc at your side, RELEASE to throw. Disc kills on contact!</p>
-                </div>
-
-                <button id="joinGameBtn">CREATE LOBBY AND INVITE</button>
+                <button id="joinGameBtn">CREATE LOBBY</button>
                 <p id="setupStatus" role="status"></p>
             </div>
 
@@ -526,6 +544,11 @@
                         <label for="lobbyPlayerLimit">Player limit</label>
                         <input type="number" id="lobbyPlayerLimit" min="2" max="12" step="1" value="2">
                     </div>
+                    <button id="copyLobbyLinkBtn">COPY LOBBY LINK</button>
+                    <div id="lobbyLinkFallback" class="input-group" hidden>
+                        <label for="lobbyLinkField">Lobby link</label>
+                        <input id="lobbyLinkField" type="text" readonly>
+                    </div>
                     <button id="startRoundBtn" disabled>START GAME</button>
                     <button id="openPlayWindowBtn" hidden>OPEN PLAY WINDOW</button>
                     <button id="newLobbyBtn" hidden>NEW LOBBY</button>
@@ -535,14 +558,21 @@
                     </div>
                     <p id="hostRoundStatus" role="status"></p>
                 </div>
-                <button id="inviteAgainBtn" hidden>INVITE AGAIN</button>
-                <button id="copyLobbyLinkBtn" hidden>COPY LOBBY LINK</button>
-                <div id="lobbyLinkFallback" class="input-group" hidden>
-                    <label for="lobbyLinkField">Lobby link</label>
-                    <input id="lobbyLinkField" type="text" readonly>
-                </div>
-                <p id="inviteStatus" role="status"></p>
+                <p id="lobbyStatus" role="status"></p>
             </div>
+
+            <section id="roundCountdown" aria-labelledby="roundTipsTitle" hidden>
+                <div class="round-tips">
+                    <h2 id="roundTipsTitle">Get ready</h2>
+                    <p id="countdownSeconds" role="timer" aria-label="Seconds until the round starts">10</p>
+                    <p>Avoid hitting light trails.</p>
+                    <ul>
+                        <li><kbd>W A S D</kbd> to steer</li>
+                        <li>Hold <kbd>E</kbd>, then release to throw your disc</li>
+                        <li><kbd>Space</kbd> drops your trail for a short speed boost</li>
+                    </ul>
+                </div>
+            </section>
 
             <div id="game-container">
                 <button id="fullScreenBtn" hidden>FULL SCREEN</button>
@@ -573,7 +603,6 @@
         // ===== AUTH & PAYMENT (from Zoom integration) =====
         let purchaseSessionId = null;
         let pendingSignIn = null;
-        let canSendInvitations = false;
         let canOpenHostWindow = false;
         let hostLobby = false;
         let roundStarted = false;
@@ -583,8 +612,9 @@
         const zoomLoginBtn = document.getElementById('zoomLoginBtn');
         const joinGameBtn = document.getElementById('joinGameBtn');
         const setupStatus = document.getElementById('setupStatus');
-        const inviteStatus = document.getElementById('inviteStatus');
-        const inviteAgainBtn = document.getElementById('inviteAgainBtn');
+        const lobbyStatus = document.getElementById('lobbyStatus');
+        const roundCountdown = document.getElementById('roundCountdown');
+        const countdownSeconds = document.getElementById('countdownSeconds');
         const copyLobbyLinkBtn = document.getElementById('copyLobbyLinkBtn');
         const lobbyLinkField = document.getElementById('lobbyLinkField');
         const lobbyLinkFallback = document.getElementById('lobbyLinkFallback');
@@ -716,11 +746,9 @@
                 const sessionId = savePurchaseSession();
                 const config = await zoomSdk.config({
                     version: '0.16',
-                    capabilities: ['getAppContext', 'sendAppInvitationToAllParticipants', 'authorize', 'onAuthorized', 'openUrl']
+                    capabilities: ['getAppContext', 'authorize', 'onAuthorized', 'openUrl']
                 });
-                const launch = document.querySelector('meta[name="zoom-invite-context"]');
-                const context = launch.content || (await zoomSdk.getAppContext()).context;
-                launch.remove();
+                const { context } = await zoomSdk.getAppContext();
                 const response = await fetch('/api/lobby-access', {
                     headers: {
                         Authorization: `ZoomApp ${context}`,
@@ -733,20 +761,18 @@
                 }
 
                 const access = await response.json();
-                canSendInvitations = !config.unsupportedApis?.includes('sendAppInvitationToAllParticipants');
                 canOpenHostWindow = !config.unsupportedApis?.includes('openUrl');
-                if (access.invited || access.canRejoin) {
+                if (access.canRejoin) {
                     authStatus.textContent = 'Joining the lobby…';
                     connectToGame('join_lobby', { context });
                     return;
                 }
                 if (access.canHost) {
-                    if (!canSendInvitations) joinGameBtn.textContent = 'CREATE LOBBY';
                     switchToGameScreen();
                     return;
                 }
 
-                authStatus.textContent = 'Open the host’s Zoom invitation to join for free. To start your own lobby, get hosting access.';
+                authStatus.textContent = 'Open the host’s lobby link to join for free. To start your own lobby, get hosting access.';
                 if (access.signedIn) {
                     showPurchaseButton(sessionId);
                 } else if (config.unsupportedApis?.some(api => api === 'authorize' || api === 'onAuthorized')) {
@@ -878,7 +904,7 @@
             audioEnabled = !audioEnabled;
             const btn = document.getElementById('audioControl');
             if (audioEnabled) {
-                btn.textContent = '\u{1F508} SOUND ON';
+                btn.textContent = 'SOUND ON';
                 if (musicShouldBePlaying && gameState && gameState.gameStarted && !gameState.gameOver) {
                     currentTrack = track1;
                     fadeInAudio(track1);
@@ -890,7 +916,7 @@
                     };
                 }
             } else {
-                btn.textContent = '\u{1F507} SOUND OFF';
+                btn.textContent = 'SOUND OFF';
                 if (currentTrack && !currentTrack.paused) {
                     fadeOutAudio(currentTrack);
                 }
@@ -944,21 +970,6 @@
             }
         }
 
-        async function inviteMeeting() {
-            const socket = ws;
-            if (!isHost || !canSendInvitations || inviteAgainBtn.disabled || socket?.readyState !== WebSocket.OPEN) return;
-            inviteAgainBtn.disabled = true;
-            inviteStatus.textContent = 'Sending Zoom invitations…';
-            try {
-                const { invitationUUID } = await zoomSdk.sendAppInvitationToAllParticipants();
-                if (!invitationUUID || socket.readyState !== WebSocket.OPEN) throw new Error('Invitation unavailable');
-                socket.send(JSON.stringify({ type: 'register_invitation', invitationId: invitationUUID }));
-            } catch {
-                inviteStatus.textContent = 'Zoom could not send the invitation. Try Invite again or copy the lobby link.';
-                inviteAgainBtn.disabled = false;
-            }
-        }
-
         function joinFromBrowser(event) {
             event.preventDefault();
             const name = document.getElementById('guestName').value.trim();
@@ -978,12 +989,12 @@
         async function copyLobbyLink() {
             try {
                 await navigator.clipboard.writeText(lobbyLinkField.value);
-                inviteStatus.textContent = 'Lobby link copied. Paste it into the meeting chat.';
+                lobbyStatus.textContent = 'Lobby link copied. Paste it into the meeting chat.';
             } catch {
                 lobbyLinkFallback.hidden = false;
                 lobbyLinkField.focus();
                 lobbyLinkField.select();
-                inviteStatus.textContent = 'Copy the selected link and paste it into the meeting chat.';
+                lobbyStatus.textContent = 'Copy the selected link and paste it into the meeting chat.';
             }
         }
 
@@ -1033,7 +1044,7 @@
             else await document.documentElement.requestFullscreen();
         }
 
-        function connectToGame(action, credentials, retries = 0) {
+        function connectToGame(action, credentials) {
             const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
             const wsHost = window.location.hostname;
             const wsPort = window.location.port ? `:${window.location.port}` : '';
@@ -1079,7 +1090,6 @@
                         const link = new URL('/', window.location.origin);
                         link.hash = new URLSearchParams({ join: data.inviteToken }).toString();
                         lobbyLinkField.value = link.href;
-                        copyLobbyLinkBtn.hidden = false;
                         setHostLobby(data);
                     }
 
@@ -1097,7 +1107,6 @@
 
                     switchToGameScreen();
                     showGameSection('lobby');
-                    inviteAgainBtn.hidden = !hostLobby || !canSendInvitations;
                     if (playWindow) {
                         document.body.classList.add('host-play-window');
                         readyBtn.hidden = true;
@@ -1105,27 +1114,25 @@
                         document.getElementById('lobbyPlayers').textContent = 'Waiting for the host to start the game in Zoom.';
                         fullScreenBtn.hidden = !document.fullscreenEnabled;
                     }
-                    if (data.created) inviteMeeting();
                 } else if (data.type === 'join_failed') {
                     joinRejected = true;
-                    if (data.retry && retries < 4) {
-                        setTimeout(() => connectToGame(action, credentials, retries + 1), 400);
-                    } else {
-                        messageArea.textContent = data.reason;
-                        joinGameBtn.disabled = false;
-                        browserJoinBtn.disabled = false;
-                    }
-                } else if (data.type === 'invitation_registered') {
-                    inviteStatus.textContent = 'Invitation sent. Waiting for players to join.';
-                    inviteAgainBtn.disabled = false;
-                } else if (data.type === 'invitation_failed') {
-                    inviteStatus.textContent = 'The lobby could not save the invitation. Try Invite again.';
-                    inviteAgainBtn.disabled = false;
+                    messageArea.textContent = data.reason;
+                    joinGameBtn.disabled = false;
+                    browserJoinBtn.disabled = false;
+                } else if (data.type === 'round_countdown') {
+                    startingRound = true;
+                    startRoundBtn.disabled = true;
+                    countdownSeconds.textContent = data.seconds;
+                    roundCountdown.hidden = false;
+                } else if (data.type === 'countdown_cancelled') {
+                    startingRound = false;
+                    roundCountdown.hidden = true;
                 } else if (data.type === 'start_failed') {
                     startingRound = false;
+                    startRoundBtn.disabled = !data.canStart;
                     hostRoundStatus.textContent = data.reason;
                 } else if (data.type === 'start_waiting') {
-                    hostRoundStatus.textContent = 'The game will start when your play window connects.';
+                    hostRoundStatus.textContent = 'The countdown starts when your play window connects.';
                 } else if (data.type === 'host_play_connected') {
                     openPlayWindowBtn.disabled = true;
                     hostPlayLinkFallback.hidden = true;
@@ -1133,11 +1140,11 @@
                     openPlayWindowBtn.disabled = false;
                     if (roundStarted && !roundFinished) hostRoundStatus.textContent = 'Play window closed. Reopen it to keep playing.';
                 } else if (data.type === 'round_started') {
+                    roundCountdown.hidden = true;
                     roundStarted = true;
                     lobbyPlayerLimit.disabled = true;
                     startRoundBtn.hidden = true;
                     openPlayWindowBtn.hidden = false;
-                    inviteAgainBtn.disabled = true;
                     copyLobbyLinkBtn.disabled = true;
                     hostRoundStatus.textContent = 'Game in progress.';
                 } else if (data.type === 'round_finished') {
@@ -1177,6 +1184,7 @@
 
                     if (gameState.gameStarted && !gameState.gameOver) {
                         if (!wasStarted) {
+                            roundCountdown.hidden = true;
                             startGameMusic();
                         }
                         showGameSection('game-container');
@@ -1192,14 +1200,14 @@
 
             socket.onclose = () => {
                 if (ws !== socket || joinRejected) return;
+                roundCountdown.hidden = true;
                 if (!joined) {
                     messageArea.textContent = 'Could not connect to the game. Try opening it again.';
                     joinGameBtn.disabled = false;
                     browserJoinBtn.disabled = false;
                 } else {
-                    inviteStatus.textContent = 'You were disconnected. Reopen the game to reconnect.';
+                    lobbyStatus.textContent = 'You were disconnected. Reopen the game to reconnect.';
                     document.getElementById('readyBtn').disabled = true;
-                    inviteAgainBtn.disabled = true;
                     copyLobbyLinkBtn.disabled = true;
                     lobbyPlayerLimit.disabled = startRoundBtn.disabled = openPlayWindowBtn.disabled = true;
                 }
@@ -1594,7 +1602,6 @@
             sendHostSound();
         });
         joinGameBtn.addEventListener('click', createLobby);
-        inviteAgainBtn.addEventListener('click', inviteMeeting);
         copyLobbyLinkBtn.addEventListener('click', copyLobbyLink);
         document.getElementById('browserJoinForm').addEventListener('submit', joinFromBrowser);
         readyBtn.addEventListener('click', sendReady);
