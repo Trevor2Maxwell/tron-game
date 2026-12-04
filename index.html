@@ -500,7 +500,7 @@
                 </div>
 
                 <button id="zoomLoginBtn" class="zoom-login-btn" style="display: none;">
-                    LOGIN WITH ZOOM
+                    SIGN IN
                 </button>
                 <div id="checkoutFallback" hidden>
                     <a id="checkoutLink" target="_blank" rel="noopener noreferrer">Open Stripe Checkout</a>
@@ -725,7 +725,7 @@
             pendingSignIn = null;
             try {
                 if (!event.result || !event.code) {
-                    authStatus.textContent = 'Zoom sign-in was cancelled. Select Sign in to host to try again.';
+                    authStatus.textContent = 'Zoom sign-in was cancelled. Select Sign In to try again.';
                     return;
                 }
                 const { context } = await zoomSdk.getAppContext();
@@ -889,7 +889,7 @@
                     authStatus.textContent = 'Zoom sign-in is unavailable. Update Zoom and reopen the app.';
                 } else {
                     zoomSdk.onAuthorized(finishZoomSignIn);
-                    zoomLoginBtn.textContent = 'SIGN IN TO HOST';
+                    zoomLoginBtn.textContent = 'SIGN IN';
                     zoomLoginBtn.onclick = loginWithZoom;
                     zoomLoginBtn.style.display = 'block';
                 }
