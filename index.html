@@ -496,7 +496,7 @@
                 </div>
 
                 <div id="authStatus" class="auth-status" role="status">
-                    Open the host’s lobby link to join for free. Please purchase the game to unlock hosting.
+                    Open the host’s lobby link to join the game, or sign in.
                 </div>
 
                 <button id="zoomLoginBtn" class="zoom-login-btn" style="display: none;">
@@ -685,6 +685,7 @@
 
         function showPurchaseButton(sessionId) {
             purchaseSessionId = sessionId;
+            authStatus.textContent = 'Signed in. Please purchase the game to unlock hosting.';
             zoomLoginBtn.textContent = 'GET HOSTING ACCESS';
             zoomLoginBtn.onclick = initiatePayment;
             zoomLoginBtn.style.display = 'block';
@@ -745,7 +746,6 @@
                     return;
                 }
                 showPurchaseButton(data.sessionId);
-                authStatus.textContent = 'Signed in. Please purchase the game to unlock hosting.';
             } catch {
                 authStatus.textContent = 'Zoom sign-in could not finish. Try again.';
             } finally {
