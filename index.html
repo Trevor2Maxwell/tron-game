@@ -117,24 +117,6 @@
             transform: translateY(-2px);
         }
 
-        #checkoutFallback {
-            margin-top: 1rem;
-        }
-
-        #checkoutFallback label {
-            display: block;
-            margin-top: .75rem;
-        }
-
-        #checkoutLink {
-            color: inherit;
-            text-decoration: underline;
-        }
-
-        #checkoutLinkField {
-            width: 100%;
-        }
-
         /* Responsive Welcome Screen */
         @media (max-width: 768px) {
             .welcome-container {
@@ -502,12 +484,6 @@
                 <button id="zoomLoginBtn" class="zoom-login-btn" style="display: none;">
                     SIGN IN
                 </button>
-                <div id="checkoutFallback" hidden>
-                    <a id="checkoutLink" target="_blank" rel="noopener noreferrer">Open Stripe Checkout</a>
-                    <label for="checkoutLinkField">Or copy this link into your browser</label>
-                    <input id="checkoutLinkField" type="text" readonly>
-                    <button id="checkoutRetryBtn" class="zoom-login-btn" type="button">START NEW CHECKOUT</button>
-                </div>
             </div>
         </div>
     </div>
@@ -653,10 +629,6 @@
         let roundFinished = false;
         const authStatus = document.getElementById('authStatus');
         const zoomLoginBtn = document.getElementById('zoomLoginBtn');
-        const checkoutFallback = document.getElementById('checkoutFallback');
-        const checkoutLink = document.getElementById('checkoutLink');
-        const checkoutLinkField = document.getElementById('checkoutLinkField');
-        document.getElementById('checkoutRetryBtn').addEventListener('click', initiatePayment);
         const joinGameBtn = document.getElementById('joinGameBtn');
         const setupStatus = document.getElementById('setupStatus');
         const lobbyStatus = document.getElementById('lobbyStatus');
@@ -756,9 +728,6 @@
         async function initiatePayment() {
             if (!purchaseSessionId || zoomLoginBtn.disabled) return;
             zoomLoginBtn.disabled = true;
-            zoomLoginBtn.textContent = 'GET HOSTING ACCESS';
-            zoomLoginBtn.onclick = initiatePayment;
-            checkoutFallback.hidden = true;
             authStatus.textContent = 'Preparing Stripe Checkout…';
             try {
                 const response = await fetch('/create-payment-session', {
@@ -781,19 +750,16 @@
                     window.location.assign(checkoutUrl.href);
                     return;
                 }
-                checkoutLink.href = checkoutUrl.href;
-                checkoutLinkField.value = checkoutUrl.href;
-                checkoutFallback.hidden = false;
-                authStatus.textContent = 'Continue in your browser. After checkout, return to Zoom and select Check hosting access.';
-                zoomLoginBtn.textContent = 'CHECK HOSTING ACCESS';
-                zoomLoginBtn.onclick = checkHostingAccess;
                 if (canOpenHostWindow) {
                     try {
                         await zoomSdk.openUrl({ url: checkoutUrl.href });
-                    } catch {
-                        // The checkout link stays available when Zoom cannot open it.
-                    }
+                        showCheckoutOpened();
+                        return;
+                    } catch { /* Offer a browser window on the next click. */ }
                 }
+                authStatus.textContent = 'Select Open Checkout to continue in your browser.';
+                zoomLoginBtn.textContent = 'OPEN CHECKOUT';
+                zoomLoginBtn.onclick = () => openCheckoutWindow(checkoutUrl.href);
             } catch {
                 authStatus.textContent = 'Stripe Checkout is unavailable. Please try again.';
             } finally {
@@ -801,8 +767,26 @@
             }
         }
 
+        function openCheckoutWindow(url) {
+            try {
+                const browserWindow = window.open('', '_blank');
+                if (browserWindow) {
+                    browserWindow.opener = null;
+                    browserWindow.location.replace(url);
+                    showCheckoutOpened();
+                    return;
+                }
+            } catch { /* Keep the button available for another attempt. */ }
+            authStatus.textContent = 'The browser could not open checkout. Allow pop-ups and select Open Checkout again.';
+        }
+
+        function showCheckoutOpened() {
+            authStatus.textContent = 'Finish checkout in your browser, then return here.';
+            zoomLoginBtn.textContent = 'CHECK HOSTING ACCESS';
+            zoomLoginBtn.onclick = checkHostingAccess;
+        }
+
         function showHostingAccess() {
-            checkoutFallback.hidden = true;
             zoomLoginBtn.style.display = 'none';
             if (inMeeting) {
                 switchToGameScreen();
@@ -823,7 +807,8 @@
                     showHostingAccess();
                     return;
                 }
-                authStatus.textContent = 'Hosting is still locked. Finish checkout in your browser, then check again.';
+                showPurchaseButton(purchaseSessionId);
+                authStatus.textContent = 'Hosting is still locked. Finish checkout in your browser or open a new checkout.';
             } catch {
                 authStatus.textContent = 'Could not check hosting access. Please try again.';
             } finally {
