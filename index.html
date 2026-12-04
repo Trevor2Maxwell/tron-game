@@ -496,11 +496,11 @@
                 </div>
 
                 <div id="authStatus" class="auth-status" role="status">
-                    Open the host’s lobby link to join for free. Please purchase the game to unlock hosting.
+                    Open the host’s lobby link to join the game, or sign in.
                 </div>
 
                 <button id="zoomLoginBtn" class="zoom-login-btn" style="display: none;">
-                    LOGIN WITH ZOOM
+                    SIGN IN
                 </button>
                 <div id="checkoutFallback" hidden>
                     <a id="checkoutLink" target="_blank" rel="noopener noreferrer">Open Stripe Checkout</a>
@@ -685,6 +685,7 @@
 
         function showPurchaseButton(sessionId) {
             purchaseSessionId = sessionId;
+            authStatus.textContent = 'Signed in. Please purchase the game to unlock hosting.';
             zoomLoginBtn.textContent = 'GET HOSTING ACCESS';
             zoomLoginBtn.onclick = initiatePayment;
             zoomLoginBtn.style.display = 'block';
@@ -725,7 +726,7 @@
             pendingSignIn = null;
             try {
                 if (!event.result || !event.code) {
-                    authStatus.textContent = 'Zoom sign-in was cancelled. Select Sign in to host to try again.';
+                    authStatus.textContent = 'Zoom sign-in was cancelled. Select Sign In to try again.';
                     return;
                 }
                 const { context } = await zoomSdk.getAppContext();
@@ -745,7 +746,6 @@
                     return;
                 }
                 showPurchaseButton(data.sessionId);
-                authStatus.textContent = 'Signed in. Please purchase the game to unlock hosting.';
             } catch {
                 authStatus.textContent = 'Zoom sign-in could not finish. Try again.';
             } finally {
@@ -889,7 +889,7 @@
                     authStatus.textContent = 'Zoom sign-in is unavailable. Update Zoom and reopen the app.';
                 } else {
                     zoomSdk.onAuthorized(finishZoomSignIn);
-                    zoomLoginBtn.textContent = 'SIGN IN TO HOST';
+                    zoomLoginBtn.textContent = 'SIGN IN';
                     zoomLoginBtn.onclick = loginWithZoom;
                     zoomLoginBtn.style.display = 'block';
                 }
