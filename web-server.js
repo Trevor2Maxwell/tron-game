@@ -9,7 +9,10 @@ const crypto = require('crypto');
 const { readZoomContext, readZoomMeeting } = require('./zoom-meeting');
 const { createZoomClientAuth, getZoomProfile } = require('./zoom-client-auth');
 require('dotenv').config();
-const stripe = process.env.STRIPE_API_SECRET ? new Stripe(process.env.STRIPE_API_SECRET) : null;
+// Pin a version that supports Managed Payments for one-time Checkout sessions.
+const stripe = process.env.STRIPE_API_SECRET
+    ? new Stripe(process.env.STRIPE_API_SECRET, { apiVersion: '2026-11-18.endive' })
+    : null;
 
 // Session management functions
 function createSession(userId, email, name) {
@@ -1272,7 +1275,7 @@ async function createHostingCheckout(req, res) {
             cancel_url: origin + '/payment-cancelled',
             customer_email: buyer.user_email,
             allow_promotion_codes: true,
-            tax_id_collection: { enabled: true },
+            integration_identifier: 'light-cycle-battle-qjnvfrzb',
             metadata: { zoom_user_id: buyer.zoom_user_id }
         });
         return send(200, {
@@ -1280,7 +1283,7 @@ async function createHostingCheckout(req, res) {
             url: '/checkout?' + new URLSearchParams({ session_id: session.id })
         });
     } catch (error) {
-        console.error('Could not create hosting checkout:', error.code || error.name);
+        console.error('Could not create hosting checkout:', error.code || error.type || error.name);
         return send(502, { error: 'Stripe Checkout could not open. Please try again.' });
     }
 }
