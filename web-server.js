@@ -13,6 +13,7 @@ require('dotenv').config();
 const stripe = process.env.STRIPE_API_SECRET
     ? new Stripe(process.env.STRIPE_API_SECRET, { apiVersion: '2026-11-18.endive' })
     : null;
+const checkoutPageTemplate = fs.readFileSync(path.join(__dirname, 'return.html'), 'utf8');
 
 // Session management functions
 function createSession(userId, email, name) {
@@ -1229,13 +1230,13 @@ function handleOAuthRoutes(req, res) {
         return true;
     }
 
-    if (url.pathname === '/checkout' || url.pathname === '/payment-success') {
+    if (url.pathname === '/checkout' || url.pathname === '/payment-success' || url.pathname === '/return.html') {
         void showCheckout(req, res, url);
         return true;
     }
 
     if (url.pathname === '/payment-cancelled') {
-        sendCheckoutPage(res, 200, 'Checkout cancelled', 'Return to Zoom to try again.');
+        sendCheckoutPage(res, 200, 'Checkout cancelled', 'Return to Light Cycle Battle in Zoom to try again.');
         return true;
     }
 
@@ -1297,11 +1298,16 @@ function fulfillHostingCheckout(session) {
     return true;
 }
 
-function sendCheckoutPage(res, status, title, message) {
-    res.writeHead(status, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
-    res.end('<!doctype html><html lang="en"><meta charset="utf-8">' +
-        '<meta name="viewport" content="width=device-width, initial-scale=1">' +
-        '<title>' + title + ' | Light Cycle Battle</title><main><h1>' + title + '</h1><p>' + message + '</p></main></html>');
+function sendCheckoutPage(res, status, title, message, state = 'notice') {
+    res.writeHead(status, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    });
+    res.end(checkoutPageTemplate
+        .replaceAll('{{TITLE}}', title)
+        .replace('{{MESSAGE}}', message)
+        .replace('{{STATE}}', state));
 }
 
 // Zoom can open this same-origin URL in the system browser before the browser goes to Stripe.
@@ -1326,7 +1332,7 @@ async function showCheckout(req, res, url) {
                 }
             }
             if (fulfillHostingCheckout(session)) {
-                return sendCheckoutPage(res, 200, 'Hosting unlocked', 'Return to Light Cycle Battle in Zoom and select Check Hosting Access.');
+                return sendCheckoutPage(res, 200, 'Hosting unlocked', 'Return to Zoom and select Check Hosting Access.', 'success');
             }
             if (session.status === 'complete' && session.payment_status === 'unpaid') {
                 return sendCheckoutPage(res, 200, 'Payment pending', 'Check hosting access in Zoom after Stripe confirms your payment.');
@@ -1386,7 +1392,6 @@ const publicFiles = new Map([
     ['tos.html', 'text/html; charset=utf-8'],
     ['quickstart.html', 'text/html; charset=utf-8'],
     ['support.html', 'text/html; charset=utf-8'],
-    ['return.html', 'text/html; charset=utf-8'],
     ['Tron sample.gif', 'image/gif'],
     ['bike.png', 'image/png'],
     ['disk.png', 'image/png'],

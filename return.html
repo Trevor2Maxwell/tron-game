@@ -1,134 +1,134 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Payment Complete - TRON Game</title>
-    <script src="https://js.stripe.com/v3/"></script>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{{TITLE}} | Light Cycle Battle</title>
     <style>
+        :root {
+            color-scheme: light;
+            --blue: #2d8cff;
+            --blue-dark: #1769c2;
+            --blue-soft: #eaf4ff;
+            --ink: #172b4d;
+            --muted: #51627a;
+            --line: #dce5ef;
+            --page: #f8fbff;
+            font-family: Inter, system-ui, Arial, sans-serif;
+            color: var(--ink);
+            background: var(--page);
+        }
+
+        * { box-sizing: border-box; }
+
         body {
-            font-family: 'Courier New', monospace;
-            background: #000;
-            color: #00ffff;
+            margin: 0;
+            min-height: 100vh;
+            min-height: 100dvh;
+        }
+
+        .topbar {
+            width: min(100% - 36px, 70rem);
+            min-height: 72px;
+            margin: auto;
             display: flex;
             align-items: center;
-            justify-content: center;
-            min-height: 100vh;
-            margin: 0;
+            border-bottom: 1px solid var(--line);
         }
-        
-        .container {
-            text-align: center;
-            max-width: 600px;
-            padding: 2rem;
-        }
-        
-        .status {
-            font-size: 1.5rem;
-            margin: 2rem 0;
-        }
-        
-        .success {
-            color: #00ff00;
-        }
-        
-        .processing {
-            color: #ffff00;
-        }
-        
-        .error {
-            color: #ff6666;
-        }
-        
-        .btn {
-            background: rgba(0, 200, 255, 0.2);
-            border: 2px solid #00c8ff;
-            color: #00ffff;
-            padding: 1rem 2rem;
-            font-size: 1.2rem;
-            margin: 1rem;
-            transition: all 0.3s;
-            border-radius: 10px;
-            cursor: pointer;
+
+        .brand {
+            color: inherit;
+            font-size: 1rem;
+            font-weight: 750;
+            letter-spacing: -.025em;
             text-decoration: none;
-            display: inline-block;
         }
-        
-        .btn:hover {
-            background: rgba(0, 255, 255, 0.3);
-            box-shadow: 0 0 20px rgba(0, 255, 255, 0.6);
+
+        main {
+            width: min(100% - 36px, 39rem);
+            margin: clamp(26px, 9vw, 88px) auto 36px;
+            padding: clamp(12px, 3vw, 24px);
+            background: var(--blue-soft);
+            border-radius: 22px;
+        }
+
+        .status-card {
+            padding: clamp(22px, 5vw, 44px);
+            border: 1px solid var(--line);
+            border-radius: 16px;
+            background: #fff;
+            box-shadow: 0 14px 32px rgb(23 75 122 / 9%);
+        }
+
+        .success-mark {
+            display: none;
+            width: 46px;
+            height: 46px;
+            margin-bottom: 22px;
+            align-items: center;
+            justify-content: center;
+            border-radius: 14px;
+            background: var(--blue-soft);
+            color: var(--blue-dark);
+            font-size: 1.5rem;
+            font-weight: 700;
+        }
+
+        main[data-checkout-state="success"] .success-mark { display: flex; }
+
+        .game-name {
+            margin: 0 0 9px;
+            color: var(--blue-dark);
+            font-size: .875rem;
+            font-weight: 700;
+        }
+
+        h1 {
+            margin: 0;
+            font-size: clamp(2rem, 6vw, 3rem);
+            line-height: 1.08;
+            letter-spacing: -.05em;
+        }
+
+        .message {
+            max-width: 34ch;
+            margin: 14px 0 22px;
+            color: var(--muted);
+            line-height: 1.65;
+        }
+
+        .help-link {
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+            min-height: 44px;
+            color: var(--blue-dark);
+            font-size: .9375rem;
+            font-weight: 650;
+            text-underline-offset: 4px;
+        }
+
+        a:focus-visible {
+            outline: 3px solid var(--blue);
+            outline-offset: 4px;
+            border-radius: 4px;
         }
     </style>
 </head>
 <body>
-    <div class="container">
-        <h1>TRON Game - Payment Status</h1>
-        <div id="status" class="status processing">Processing payment...</div>
-        <div id="details"></div>
-        <a href="/" class="btn" id="returnBtn" style="display: none;">Return to Game</a>
-    </div>
-
-    <script nonce="{{CSP_NONCE}}">
-        const urlParams = new URLSearchParams(window.location.search);
-        const sessionId = urlParams.get('session_id');
-        
-        if (!sessionId) {
-            document.getElementById('status').className = 'status error';
-            document.getElementById('status').textContent = 'Error: No session ID found';
-        } else {
-            // Check session status
-            fetch(`/session-status?session_id=${sessionId}`)
-                .then(response => response.json())
-                .then(data => {
-                    const statusEl = document.getElementById('status');
-                    const detailsEl = document.getElementById('details');
-                    const returnBtn = document.getElementById('returnBtn');
-                    
-                    if (data.status === 'complete') {
-                        statusEl.className = 'status success';
-                        statusEl.textContent = 'Payment Successful! 🎮';
-                        detailsEl.innerHTML = `<p>Thank you for your purchase! You now have lifetime access to TRON Light Cycles.</p><p>Email: ${data.customer_email}</p>`;
-                        returnBtn.style.display = 'inline-block';
-                        
-                        // Redirect after 3 seconds
-                        setTimeout(() => {
-                            window.location.href = '/?auth=success&paid=true';
-                        }, 3000);
-                    } else if (data.status === 'open') {
-                        statusEl.className = 'status processing';
-                        statusEl.textContent = 'Payment is being processed...';
-                        detailsEl.innerHTML = `<p>Your payment is being processed. This may take a few moments.</p>`;
-                        
-                        // Check again in 2 seconds
-                        setTimeout(checkStatus, 2000);
-                    } else {
-                        statusEl.className = 'status error';
-                        statusEl.textContent = 'Payment Failed';
-                        detailsEl.innerHTML = `<p>There was an issue with your payment. Please try again.</p>`;
-                        returnBtn.style.display = 'inline-block';
-                    }
-                })
-                .catch(error => {
-                    document.getElementById('status').className = 'status error';
-                    document.getElementById('status').textContent = 'Error checking payment status';
-                    document.getElementById('details').innerHTML = `<p>Please contact support if this issue persists.</p>`;
-                });
-        }
-        
-        function checkStatus() {
-            fetch(`/session-status?session_id=${sessionId}`)
-                .then(response => response.json())
-                .then(data => {
-                    if (data.status === 'complete') {
-                        window.location.href = '/?auth=success&paid=true';
-                    } else {
-                        setTimeout(checkStatus, 2000);
-                    }
-                })
-                .catch(() => {
-                    setTimeout(checkStatus, 2000);
-                });
-        }
-    </script>
+    <header class="topbar">
+        <a class="brand" href="https://nerdmetrics.tech/">Nerdmetric Games</a>
+    </header>
+    <main data-checkout-state="{{STATE}}">
+        <div class="status-card">
+            <div class="success-mark" aria-hidden="true">&#10003;</div>
+            <p class="game-name">Light Cycle Battle</p>
+            <h1>{{TITLE}}</h1>
+            <p class="message">{{MESSAGE}}</p>
+            <a class="help-link" href="https://nerdmetrics.tech/games/light-cycle-battle/">
+                View game help <span aria-hidden="true">&rarr;</span>
+            </a>
+        </div>
+    </main>
 </body>
 </html>
