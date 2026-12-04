@@ -4,11 +4,12 @@ const fs = require('fs');
 const path = require('path');
 const msgpack = require('msgpack-lite');
 const Database = require('better-sqlite3');
-const stripe = require('stripe')(process.env.STRIPE_API_SECRET);
+const Stripe = require('stripe');
 const crypto = require('crypto');
-const { readZoomMeeting } = require('./zoom-meeting');
+const { readZoomContext, readZoomMeeting } = require('./zoom-meeting');
 const { createZoomClientAuth, getZoomProfile } = require('./zoom-client-auth');
 require('dotenv').config();
+const stripe = process.env.STRIPE_API_SECRET ? new Stripe(process.env.STRIPE_API_SECRET) : null;
 
 // Session management functions
 function createSession(userId, email, name) {
@@ -69,6 +70,8 @@ db.exec(`
 `);
 
 const paidHost = db.prepare('SELECT 1 FROM paid_hosts WHERE zoom_user_id = ?');
+const grantHosting = db.prepare('INSERT INTO paid_hosts (zoom_user_id) VALUES (?) ON CONFLICT (zoom_user_id) DO NOTHING');
+const hostingPriceId = process.env.STRIPE_HOSTING_PRICE_ID;
 
 // Efficient comparison functions - avoid expensive JSON.stringify
 function arrayEquals(a, b) {
@@ -946,9 +949,9 @@ const zoomEnvironments = [
 ].filter(config => config.clientId && config.clientSecret);
 const zoomClientAuth = createZoomClientAuth();
 
-function verifyZoomLaunch(token) {
+function verifyZoomLaunch(token, readContext = readZoomMeeting) {
     for (const config of zoomEnvironments) {
-        const meeting = readZoomMeeting(token, config);
+        const meeting = readContext(token, config);
         if (meeting) return { meeting, config };
     }
     return null;
@@ -963,8 +966,8 @@ async function handleZoomClientAuth(req, res, pathname) {
         res.setHeader('Allow', 'POST');
         return send(405, { error: 'Method not allowed.' });
     }
-    const launch = verifyZoomLaunch(req.headers.authorization?.match(/^ZoomApp ([^ ]+)$/)?.[1]);
-    if (!launch) return send(403, { error: 'Reopen the game inside your Zoom meeting.' });
+    const launch = verifyZoomLaunch(req.headers.authorization?.match(/^ZoomApp ([^ ]+)$/)?.[1], readZoomContext);
+    if (!launch) return send(403, { error: 'Reopen the game from Apps in Zoom.' });
     const { meeting, config } = launch;
     if (pathname === '/auth/client/start') {
         const challenge = zoomClientAuth.begin(meeting, config);
@@ -986,11 +989,11 @@ async function handleZoomClientAuth(req, res, pathname) {
 
         const profile = await getZoomProfile(config, code, verifier, redirectUri);
         if (profile.id !== meeting.userId || !profile.email) {
-            return send(403, { error: 'The signed-in account did not match the Zoom meeting.' });
+            return send(403, { error: 'The signed-in account did not match the Zoom launch.' });
         }
         const name = [profile.first_name, profile.last_name].filter(Boolean).join(' ');
         const sessionId = createSession(profile.id, profile.email, name);
-        return send(200, { sessionId, user: { id: profile.id } });
+        return send(200, { sessionId, user: { id: profile.id }, paid: Boolean(paidHost.get(profile.id)) });
     } catch {
         return send(502, { error: 'Zoom sign-in could not finish. Try again.' });
     }
@@ -1218,191 +1221,159 @@ function handleOAuthRoutes(req, res) {
         return true;
     }
     
-    // Create payment session
     if (url.pathname === '/create-payment-session') {
-        if (req.method !== 'POST') {
-            res.writeHead(405, { 'Content-Type': 'text/html' });
-            res.end('<h1>Method not allowed</h1>');
-            return true;
-        }
-        
-        const sessionId = req.headers.authorization?.match(/^Bearer ([a-f0-9]{64})$/i)?.[1];
-        const buyer = sessionId ? validateSession(sessionId) : null;
-        if (!buyer) {
-            res.writeHead(401, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ error: 'Sign in to Zoom again before opening checkout.' }));
-            return true;
-        }
+        void createHostingCheckout(req, res);
+        return true;
+    }
 
-        req.resume();
-        req.on('end', async () => {
-            try {
-                if (!stripe) {
-                    console.error('Stripe not initialized - missing STRIPE_API_SECRET');
-                    res.writeHead(500, { 'Content-Type': 'application/json' });
-                    res.end(JSON.stringify({ error: 'Stripe not configured - missing STRIPE_API_SECRET' }));
-                    return;
-                }
-                
-                // Get product and price from Stripe
-                const product = await stripe.products.retrieve('prod_UChr0xPDcDuSyl'); // Your product ID
-                const price = await stripe.prices.retrieve('price_1TEIS2KlIqX3xNv9pmlDayrP'); // Your price ID
-                
-                const session = await stripe.checkout.sessions.create({
-                    payment_method_types: ['card'],
-                    mode: 'payment',
-                    line_items: [{
-                        price: price.id, // Use dynamic price from Stripe
-                        quantity: 1
-                    }],
-                    success_url: `https://tron-game-zoom.fly.dev/payment-success?session_id={CHECKOUT_SESSION_ID}`,
-                    cancel_url: `https://tron-game-zoom.fly.dev/payment-cancelled`,
-                    customer_email: buyer.user_email,
-                    discounts: [], // Allow promo codes
-                    allow_promotion_codes: true, // Enable promo code field
-                    tax_id_collection: { enabled: true }, // Show tax breakdown - Canadian digital goods tax ID
-                    metadata: { zoom_user_id: buyer.zoom_user_id } // Store user ID for payment verification
-                });
-                
-                console.log('Stripe session created:', session.id);
-                res.writeHead(200, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ sessionId: session.id, url: session.url }));
-                
-            } catch (error) {
-                console.error('Error creating payment session:', error);
-                console.error('Error details:', error.message);
-                console.error('Error type:', error.type);
-                console.error('Error stack:', error.stack);
-                res.writeHead(500, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ error: 'Failed to create payment session: ' + error.message }));
-            }
-        });
+    if (url.pathname === '/checkout' || url.pathname === '/payment-success') {
+        void showCheckout(req, res, url);
         return true;
     }
-    
-    // Payment success callback
-    if (url.pathname === '/payment-success') {
-        const sessionId = url.searchParams.get('session_id');
-        
-        if (sessionId) {
-            (async () => {
-                try {
-                    // Verify the session was paid
-                    const session = await stripe.checkout.sessions.retrieve(sessionId);
-                    
-                    if (session.payment_status === 'paid' && session.metadata.zoom_user_id) {
-                        // Add user to paid_hosts table
-                        const stmt = db.prepare('INSERT OR REPLACE INTO paid_hosts (zoom_user_id, paid_at) VALUES (?, CURRENT_TIMESTAMP)');
-                        stmt.run(session.metadata.zoom_user_id);
-                        
-                        console.log(`User ${session.metadata.zoom_user_id} successfully paid for access`);
-                        
-                        // Find user session and redirect with session ID (no user data in URL)
-                        const userSessionStmt = db.prepare(`
-                            SELECT session_id 
-                            FROM user_sessions 
-                            WHERE zoom_user_id = ? 
-                            ORDER BY created_at DESC 
-                            LIMIT 1
-                        `);
-                        const userSession = userSessionStmt.get(session.metadata.zoom_user_id);
-                        
-                        if (userSession) {
-                            res.writeHead(302, { 'Location': `/?auth=success&paid=true&session=${userSession.session_id}` });
-                        } else {
-                            // Fallback without session
-                            res.writeHead(302, { 'Location': `/?auth=success&paid=true` });
-                        }
-                        res.end();
-                        return;
-                    }
-                } catch (error) {
-                    console.error('Error verifying payment:', error);
-                }
-                
-                // If payment verification fails, show error page
-                res.writeHead(400, { 'Content-Type': 'text/html' });
-                res.end('<h1>Payment verification failed</h1>');
-            })();
-            return true;
-        }
-        
-        res.writeHead(400, { 'Content-Type': 'text/html' });
-        res.end('<h1>Missing payment session ID</h1>');
-        return true;
-    }
-    
-    // Payment cancelled
+
     if (url.pathname === '/payment-cancelled') {
-        res.writeHead(302, { 'Location': '/?payment=cancelled' });
-        res.end();
+        sendCheckoutPage(res, 200, 'Checkout cancelled', 'Return to Zoom to try again.');
         return true;
     }
-    
-    // Stripe webhook handler
+
     if (url.pathname === '/webhook') {
-        if (req.method !== 'POST') {
-            res.writeHead(405, { 'Content-Type': 'text/html' });
-            res.end('<h1>Method not allowed</h1>');
-            return true;
-        }
-        
-        let body = '';
-        req.on('data', chunk => body += chunk);
-        req.on('end', () => {
-            const sig = req.headers['stripe-signature'];
-            const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET;
-            
-            if (!webhookSecret) {
-                console.error('STRIPE_WEBHOOK_SECRET not configured');
-                res.writeHead(500, { 'Content-Type': 'text/html' });
-                res.end('<h1>Webhook secret not configured</h1>');
-                return;
-            }
-            
-            try {
-                // Verify webhook signature
-                const event = JSON.parse(body);
-                console.log('Received Stripe webhook:', event.type);
-                
-                // Handle checkout.session.completed event
-                if (event.type === 'checkout.session.completed') {
-                    const session = event.data.object;
-                    
-                    // Find user session that created this payment
-                    const userSessionStmt = db.prepare(`
-                        SELECT zoom_user_id, user_email 
-                        FROM user_sessions 
-                        WHERE created_at >= datetime('now', '-1 hour')
-                        ORDER BY created_at DESC 
-                        LIMIT 1
-                    `);
-                    const userSession = userSessionStmt.get();
-                    
-                    if (userSession && userSession.zoom_user_id) {
-                        // Add user to paid_hosts table (permanent record)
-                        const stmt = db.prepare('INSERT OR REPLACE INTO paid_hosts (zoom_user_id, paid_at) VALUES (?, CURRENT_TIMESTAMP)');
-                        stmt.run(userSession.zoom_user_id);
-                        
-                        console.log(`Payment completed! Added user ${userSession.zoom_user_id} to paid_hosts table`);
-                    } else {
-                        console.warn('Payment completed but no matching user session found');
-                    }
-                }
-                
-                res.writeHead(200, { 'Content-Type': 'text/html' });
-                res.end('Webhook received');
-                
-            } catch (error) {
-                console.error('Webhook error:', error);
-                res.writeHead(400, { 'Content-Type': 'text/html' });
-                res.end('<h1>Webhook error</h1>');
-            }
-        });
+        void handleStripeWebhook(req, res);
         return true;
     }
-    
+
     return false;
+}
+
+async function createHostingCheckout(req, res) {
+    const send = (status, data) => {
+        res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify(data));
+    };
+    if (req.method !== 'POST') {
+        res.setHeader('Allow', 'POST');
+        return send(405, { error: 'Method not allowed.' });
+    }
+
+    const sessionId = req.headers.authorization?.match(/^Bearer ([a-f0-9]{64})$/i)?.[1];
+    const buyer = sessionId ? validateSession(sessionId) : null;
+    if (!buyer) return send(401, { error: 'Reopen the game and sign in to Zoom again before opening checkout.' });
+    if (paidHost.get(buyer.zoom_user_id)) return send(200, { paid: true });
+    if (!stripe || !hostingPriceId) {
+        return send(503, { error: 'Stripe Checkout is unavailable. Please try again later.' });
+    }
+
+    req.resume();
+    try {
+        const origin = new URL(ZOOM_CONFIG.homeUrl).origin;
+        const session = await stripe.checkout.sessions.create({
+            mode: 'payment',
+            line_items: [{ price: hostingPriceId, quantity: 1 }],
+            success_url: origin + '/payment-success?session_id={CHECKOUT_SESSION_ID}',
+            cancel_url: origin + '/payment-cancelled',
+            customer_email: buyer.user_email,
+            allow_promotion_codes: true,
+            tax_id_collection: { enabled: true },
+            metadata: { zoom_user_id: buyer.zoom_user_id }
+        });
+        return send(200, {
+            sessionId: session.id,
+            url: '/checkout?' + new URLSearchParams({ session_id: session.id })
+        });
+    } catch (error) {
+        console.error('Could not create hosting checkout:', error.code || error.name);
+        return send(502, { error: 'Stripe Checkout could not open. Please try again.' });
+    }
+}
+
+function fulfillHostingCheckout(session) {
+    const userId = session.metadata?.zoom_user_id;
+    const paid = session.payment_status === 'paid' ||
+        (session.payment_status === 'no_payment_required' && session.amount_total === 0);
+    if (session.mode !== 'payment' || session.status !== 'complete' || !paid || !userId) return false;
+    grantHosting.run(userId);
+    return true;
+}
+
+function sendCheckoutPage(res, status, title, message) {
+    res.writeHead(status, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.end('<!doctype html><html lang="en"><meta charset="utf-8">' +
+        '<meta name="viewport" content="width=device-width, initial-scale=1">' +
+        '<title>' + title + ' | Light Cycle Battle</title><main><h1>' + title + '</h1><p>' + message + '</p></main></html>');
+}
+
+// Zoom can open this same-origin URL in the system browser before the browser goes to Stripe.
+async function showCheckout(req, res, url) {
+    if (req.method !== 'GET') {
+        res.setHeader('Allow', 'GET');
+        return sendCheckoutPage(res, 405, 'Method not allowed', 'Open Checkout from the game.');
+    }
+    const sessionId = url.searchParams.get('session_id');
+    if (!stripe || !/^cs_(?:test|live)_[a-z0-9]+$/i.test(sessionId || '')) {
+        return sendCheckoutPage(res, 400, 'Checkout unavailable', 'Return to the game to open a new checkout.');
+    }
+
+    try {
+        const session = await stripe.checkout.sessions.retrieve(sessionId);
+        if (session.mode === 'payment' && session.metadata?.zoom_user_id) {
+            if (url.pathname === '/checkout' && session.status === 'open' && session.url) {
+                const destination = new URL(session.url);
+                if (destination.origin === 'https://checkout.stripe.com') {
+                    res.writeHead(303, { Location: destination.href, 'Cache-Control': 'no-store' });
+                    return res.end();
+                }
+            }
+            if (fulfillHostingCheckout(session)) {
+                return sendCheckoutPage(res, 200, 'Hosting unlocked', 'Return to Light Cycle Battle in Zoom and select Check Hosting Access.');
+            }
+            if (session.status === 'complete' && session.payment_status === 'unpaid') {
+                return sendCheckoutPage(res, 200, 'Payment pending', 'Check hosting access in Zoom after Stripe confirms your payment.');
+            }
+        }
+    } catch (error) {
+        console.error('Could not verify hosting checkout:', error.code || error.name);
+    }
+    return sendCheckoutPage(res, 400, 'Checkout unavailable', 'Return to the game to open a new checkout.');
+}
+
+async function handleStripeWebhook(req, res) {
+    if (req.method !== 'POST') {
+        res.writeHead(405, { Allow: 'POST' });
+        return res.end();
+    }
+    if (!stripe || !process.env.STRIPE_WEBHOOK_SECRET) {
+        res.writeHead(503);
+        return res.end('Webhook unavailable');
+    }
+
+    let event;
+    try {
+        const chunks = [];
+        let size = 0;
+        for await (const chunk of req) {
+            size += chunk.length;
+            if (size > 1024 * 1024) {
+                res.writeHead(413);
+                return res.end('Webhook too large');
+            }
+            chunks.push(chunk);
+        }
+        event = stripe.webhooks.constructEvent(Buffer.concat(chunks), req.headers['stripe-signature'], process.env.STRIPE_WEBHOOK_SECRET);
+    } catch {
+        res.writeHead(400);
+        return res.end('Invalid Stripe webhook');
+    }
+
+    try {
+        if (event.type === 'checkout.session.completed' || event.type === 'checkout.session.async_payment_succeeded') {
+            fulfillHostingCheckout(event.data.object);
+        }
+        res.writeHead(200);
+        return res.end('Webhook received');
+    } catch (error) {
+        console.error('Could not grant hosting access:', error.code || error.name);
+        res.writeHead(500);
+        return res.end('Could not complete fulfillment');
+    }
 }
 
 const publicFiles = new Map([
@@ -1454,20 +1425,21 @@ const httpServer = http.createServer((req, res) => {
     const parsedUrl = new URL(req.url, `http://${req.headers.host}`);
     if (parsedUrl.pathname === '/api/lobby-access' && req.method === 'GET') {
         const authorization = req.headers.authorization || '';
-        const meeting = verifyZoomLaunch(authorization.match(/^ZoomApp ([^ ]+)$/)?.[1])?.meeting;
+        const meeting = verifyZoomLaunch(authorization.match(/^ZoomApp ([^ ]+)$/)?.[1], readZoomContext)?.meeting;
         res.setHeader('Cache-Control', 'no-store');
         res.setHeader('Content-Type', 'application/json');
         if (!meeting) {
             res.writeHead(403);
-            res.end(JSON.stringify({ error: 'This Zoom launch could not be verified. Reopen the game from Apps inside the meeting.' }));
+            res.end(JSON.stringify({ error: 'This Zoom launch could not be verified. Reopen the game from Apps in Zoom.' }));
             return;
         }
 
-        const room = activeRooms.get(meeting.meetingId);
+        const room = meeting.meetingId ? activeRooms.get(meeting.meetingId) : null;
         const sessionId = req.headers['x-game-session'];
         const session = typeof sessionId === 'string' && /^[a-f0-9]{64}$/i.test(sessionId)
             ? validateSession(sessionId) : null;
         res.end(JSON.stringify({
+            inMeeting: Boolean(meeting.meetingId),
             canHost: Boolean(paidHost.get(meeting.userId)),
             canRejoin: Boolean(room?.playerIdsByIdentity.has(`zoom:${meeting.userId}`)),
             signedIn: session?.zoom_user_id === meeting.userId

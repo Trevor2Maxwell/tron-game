@@ -1,6 +1,6 @@
 const { createDecipheriv, createHash } = require('node:crypto');
 
-function readZoomMeeting(token, { clientId, clientSecret }, now = Date.now()) {
+function readZoomContext(token, { clientId, clientSecret }, now = Date.now()) {
     if (!clientId || !clientSecret || typeof token !== 'string' || token.length > 8192 ||
         !/^[a-z0-9+/_-]+={0,2}$/i.test(token)) return null;
 
@@ -27,12 +27,13 @@ function readZoomMeeting(token, { clientId, clientSecret }, now = Date.now()) {
         const expiresAt = expiry < 1e12 ? expiry * 1000 : expiry;
         if (!Number.isFinite(expiresAt) || expiresAt <= now ||
             claims.iss !== 'marketplace.zoom.us' || claims.aud !== clientId ||
-            claims.typ !== 'meeting' || !validId(claims.mid) || !validId(claims.uid)) {
+            !validId(claims.uid) ||
+            (claims.typ !== 'panel' && (claims.typ !== 'meeting' || !validId(claims.mid)))) {
             return null;
         }
 
         return {
-            meetingId: claims.mid,
+            meetingId: claims.typ === 'meeting' ? claims.mid : null,
             userId: claims.uid,
             invitationId: validId(claims.iid) ? claims.iid : null
         };
@@ -41,8 +42,13 @@ function readZoomMeeting(token, { clientId, clientSecret }, now = Date.now()) {
     }
 }
 
+function readZoomMeeting(token, config, now) {
+    const context = readZoomContext(token, config, now);
+    return context?.meetingId ? context : null;
+}
+
 function validId(value) {
     return typeof value === 'string' && value.length > 0 && value.length <= 256;
 }
 
-module.exports = { readZoomMeeting, validId };
+module.exports = { readZoomContext, readZoomMeeting, validId };

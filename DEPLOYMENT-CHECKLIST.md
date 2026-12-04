@@ -2,7 +2,7 @@
 
 ## Light Cycle Battle Marketplace submission
 
-The requested price is US$1.99 one time for the game host. Nerd Metrics hosts the game on Fly.io. Invited guests should join the host's lobby for free. Confirm how Zoom will accept the one-time purchase before enabling a checkout path.
+The requested price is C$7.40 one time for the game host. Nerd Metrics hosts the game on Fly.io. Invited guests should join the host's lobby for free. Confirm with Zoom whether hosted Stripe Checkout is permitted for the public listing.
 
 ### Prepared in this workspace
 
@@ -11,7 +11,6 @@ The requested price is US$1.99 one time for the game host. Nerd Metrics hosts th
 - Revalidate a saved session when the app reopens and remove OAuth codes and Zoom profile details from the targeted sign-in logs.
 - Drafted the player [quick start](quickstart.html), [support page](support.html), and [application architecture](output/pdf/light-cycle-battle-architecture.pdf).
 - Set the draft listing's industry to **Other** and refreshed the short description.
-- Verified a live Stripe catalog entry and one-time US$1.99 price for Light Cycle Battle. The game does not yet use this price.
 
 ### Zoom submission checklist
 
@@ -27,16 +26,18 @@ The requested price is US$1.99 one time for the game host. Nerd Metrics hosts th
 
 ### Production and payment prerequisites
 
-- [ ] Ask Zoom whether its native Marketplace supports a US$1.99 one-time host license for this app, or whether reviewers allow a direct hosted Stripe Checkout and where it may be linked. The standard Zoom pricing page documents monthly and annual paid plans. For the native route, complete payout onboarding and configure the free and paid plans after Zoom confirms the billing option.
+- [ ] Ask Zoom whether its native Marketplace supports a C$7.40 one-time host license for this app, or whether reviewers allow a direct hosted Stripe Checkout and where it may be linked. The standard Zoom pricing page documents monthly and annual paid plans.
 - [ ] Configure the Production Zoom OAuth client on Fly.io and verify the Home URL, redirect URL, runtime secret, domain allow list, and HTTPS response headers. The versioned Fly.io config currently contains the Development Zoom client ID.
 - [ ] Implement verified Zoom launch context, the host entitlement check, server-enforced hosting privileges, and a guest path into the correct lobby. Enable Collaborate Mode, Play Together, and Guest Mode in the live Production configuration after they pass testing.
-- [ ] Wire the approved checkout path into hosting access. Use verified Zoom entitlements for native Zoom purchases. Use a verified Stripe payment event and a server-side host entitlement if Zoom approves direct Stripe Checkout.
-- [ ] Use a company-owned domain for the listing's resource URLs and complete Zoom's domain verification. Confirm the release name and commercial-use rights for the graphics, music, and other assets featured in the app.
+- [ ] Set `STRIPE_HOSTING_PRICE_ID` on Fly.io to the active, one-time C$7.40 price ID in the live Stripe account the game uses. Make sure the reviewer's promotion code applies to that product.
+- [ ] Configure the Stripe webhook at `https://tron-game-zoom.fly.dev/webhook` for `checkout.session.completed` and `checkout.session.async_payment_succeeded`. Set the endpoint signing secret in Fly.io as `STRIPE_WEBHOOK_SECRET`. Confirm checkout opens from both the Zoom Apps panel and a meeting, and verify a completed 100%-off checkout unlocks hosting for the correct Zoom user.
+- [ ] Verify `nerdmetrics.tech` using Zoom's TXT record in Cloudflare DNS. If Zoom lists `fly.dev`, request manual approval for `tron-game-zoom.fly.dev` through [Zoom domain verification](https://developers.zoom.us/docs/distribute/app-submission/verify-domains/).
+- [ ] Confirm the release name and commercial-use rights for the graphics, music, and other assets featured in the app.
 - [ ] Verify the uninstall notification and its effect on stored Zoom data. Review remaining logs for sensitive data and remove public test-mode access from production.
 
 ### Question for Zoom Marketplace review
 
-> Nerd Metrics is preparing Light Cycle Battle, a Zoom meeting game. We want to charge the person who hosts a game US$1.99 once, with invited colleagues joining free. Can we configure a one-time purchase through Zoom Marketplace? If the standard pricing editor only supports subscriptions, may we link to a hosted Stripe Checkout for the one-time host license, and where should that link appear for your review?
+> Nerd Metrics is preparing Light Cycle Battle, a Zoom meeting game. We want to charge the person who hosts a game C$7.40 once, with invited colleagues joining free. Can we configure a one-time purchase through Zoom Marketplace? If the standard pricing editor only supports subscriptions, may we link to a hosted Stripe Checkout for the one-time host license, and where should that link appear for your review?
 
 [Zoom Developer Support](https://developers.zoom.us/support/) · [Zoom pricing plans](https://developers.zoom.us/docs/distribute/monetization/pricing-plans/)
 

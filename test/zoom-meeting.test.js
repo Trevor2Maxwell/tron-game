@@ -1,7 +1,7 @@
 const assert = require('node:assert/strict');
 const { createCipheriv, createHash, randomBytes } = require('node:crypto');
 const { test } = require('node:test');
-const { readZoomMeeting } = require('../zoom-meeting');
+const { readZoomContext, readZoomMeeting } = require('../zoom-meeting');
 
 const credentials = { clientId: 'example-app', clientSecret: 'example-secret' };
 const now = Date.UTC(2026, 11, 2);
@@ -46,6 +46,16 @@ test('rejects a nonmeeting, expired, or different app context', () => {
     ]) {
         assert.equal(readZoomMeeting(encodeContext({ ...meeting, ...change }), credentials, now), null);
     }
+});
+
+test('accepts a signed Apps panel launch for account access without a meeting', () => {
+    const panel = { ...meeting, typ: 'panel', mid: undefined, iid: undefined };
+    const token = encodeContext(panel);
+    assert.deepEqual(readZoomContext(token, credentials, now), {
+        meetingId: null, userId: 'test-user', invitationId: null
+    });
+    assert.equal(readZoomMeeting(token, credentials, now), null);
+    assert.equal(readZoomContext(encodeContext({ ...panel, typ: 'chat' }), credentials, now), null);
 });
 
 test('rejects invalid Zoom context and credentials', () => {
