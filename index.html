@@ -117,6 +117,24 @@
             transform: translateY(-2px);
         }
 
+        #checkoutFallback {
+            margin-top: 1rem;
+        }
+
+        #checkoutFallback label {
+            display: block;
+            margin-top: .75rem;
+        }
+
+        #checkoutLink {
+            color: inherit;
+            text-decoration: underline;
+        }
+
+        #checkoutLinkField {
+            width: 100%;
+        }
+
         /* Responsive Welcome Screen */
         @media (max-width: 768px) {
             .welcome-container {
@@ -478,12 +496,18 @@
                 </div>
 
                 <div id="authStatus" class="auth-status" role="status">
-                    Open the game from Apps inside a Zoom meeting.
+                    Open the host’s lobby link to join for free. Please purchase the game to unlock hosting.
                 </div>
 
                 <button id="zoomLoginBtn" class="zoom-login-btn" style="display: none;">
                     LOGIN WITH ZOOM
                 </button>
+                <div id="checkoutFallback" hidden>
+                    <a id="checkoutLink" target="_blank" rel="noopener noreferrer">Open Stripe Checkout</a>
+                    <label for="checkoutLinkField">Or copy this link into your browser</label>
+                    <input id="checkoutLinkField" type="text" readonly>
+                    <button id="checkoutRetryBtn" class="zoom-login-btn" type="button">START NEW CHECKOUT</button>
+                </div>
             </div>
         </div>
     </div>
@@ -621,12 +645,18 @@
         let purchaseSessionId = null;
         let pendingSignIn = null;
         let canOpenHostWindow = false;
+        let zoomLaunch = false;
+        let inMeeting = false;
         let hostLobby = false;
         let roundStarted = false;
         let startingRound = false;
         let roundFinished = false;
         const authStatus = document.getElementById('authStatus');
         const zoomLoginBtn = document.getElementById('zoomLoginBtn');
+        const checkoutFallback = document.getElementById('checkoutFallback');
+        const checkoutLink = document.getElementById('checkoutLink');
+        const checkoutLinkField = document.getElementById('checkoutLinkField');
+        document.getElementById('checkoutRetryBtn').addEventListener('click', initiatePayment);
         const joinGameBtn = document.getElementById('joinGameBtn');
         const setupStatus = document.getElementById('setupStatus');
         const lobbyStatus = document.getElementById('lobbyStatus');
@@ -710,8 +740,12 @@
                     return;
                 }
                 localStorage.setItem('tronSessionId', data.sessionId);
+                if (data.paid) {
+                    showHostingAccess();
+                    return;
+                }
                 showPurchaseButton(data.sessionId);
-                authStatus.textContent = 'Signed in. Get hosting access to start your own lobby.';
+                authStatus.textContent = 'Signed in. Please purchase the game to unlock hosting.';
             } catch {
                 authStatus.textContent = 'Zoom sign-in could not finish. Try again.';
             } finally {
@@ -720,7 +754,12 @@
         }
 
         async function initiatePayment() {
-            if (!purchaseSessionId) return;
+            if (!purchaseSessionId || zoomLoginBtn.disabled) return;
+            zoomLoginBtn.disabled = true;
+            zoomLoginBtn.textContent = 'GET HOSTING ACCESS';
+            zoomLoginBtn.onclick = initiatePayment;
+            checkoutFallback.hidden = true;
+            authStatus.textContent = 'Preparing Stripe Checkout…';
             try {
                 const response = await fetch('/create-payment-session', {
                     method: 'POST',
@@ -729,14 +768,66 @@
 
                 const data = await response.json();
 
-                if (data.url) {
-                    window.location.href = data.url;
-                } else {
-                    alert('Failed to create payment session: ' + (data.error || 'Unknown error'));
+                if (data.paid) {
+                    showHostingAccess();
+                    return;
                 }
-            } catch (error) {
-                console.error('Payment error:', error);
-                alert('Payment failed: ' + error.message);
+                if (!response.ok) {
+                    authStatus.textContent = data.error || 'Stripe Checkout is unavailable. Please try again.';
+                    return;
+                }
+                const checkoutUrl = new URL(data.url, window.location.origin);
+                if (!zoomLaunch) {
+                    window.location.assign(checkoutUrl.href);
+                    return;
+                }
+                checkoutLink.href = checkoutUrl.href;
+                checkoutLinkField.value = checkoutUrl.href;
+                checkoutFallback.hidden = false;
+                authStatus.textContent = 'Continue in your browser. After checkout, return to Zoom and select Check hosting access.';
+                zoomLoginBtn.textContent = 'CHECK HOSTING ACCESS';
+                zoomLoginBtn.onclick = checkHostingAccess;
+                if (canOpenHostWindow) {
+                    try {
+                        await zoomSdk.openUrl({ url: checkoutUrl.href });
+                    } catch {
+                        // The checkout link stays available when Zoom cannot open it.
+                    }
+                }
+            } catch {
+                authStatus.textContent = 'Stripe Checkout is unavailable. Please try again.';
+            } finally {
+                zoomLoginBtn.disabled = false;
+            }
+        }
+
+        function showHostingAccess() {
+            checkoutFallback.hidden = true;
+            zoomLoginBtn.style.display = 'none';
+            if (inMeeting) {
+                switchToGameScreen();
+                return;
+            }
+            authStatus.textContent = 'Hosting is unlocked. Open the game from Apps inside a Zoom meeting to create a lobby.';
+        }
+
+        async function checkHostingAccess() {
+            zoomLoginBtn.disabled = true;
+            try {
+                const { context } = await zoomSdk.getAppContext();
+                const response = await fetch('/api/lobby-access', {
+                    headers: { Authorization: `ZoomApp ${context}` }
+                });
+                if (!response.ok) throw new Error('Could not check hosting access');
+                if ((await response.json()).canHost) {
+                    showHostingAccess();
+                    return;
+                }
+                authStatus.textContent = 'Hosting is still locked. Finish checkout in your browser, then check again.';
+            } catch {
+                authStatus.textContent = 'Could not check hosting access. Please try again.';
+            } finally {
+                zoomLoginBtn.disabled = false;
             }
         }
 
@@ -760,8 +851,8 @@
         }
 
         async function openZoomGame() {
+            const sessionId = savePurchaseSession();
             try {
-                const sessionId = savePurchaseSession();
                 const config = await zoomSdk.config({
                     version: '0.16',
                     capabilities: ['getAppContext', 'authorize', 'onAuthorized', 'openUrl']
@@ -779,6 +870,8 @@
                 }
 
                 const access = await response.json();
+                zoomLaunch = true;
+                inMeeting = access.inMeeting;
                 canOpenHostWindow = !config.unsupportedApis?.includes('openUrl');
                 if (access.canRejoin) {
                     authStatus.textContent = 'Joining the lobby…';
@@ -786,11 +879,10 @@
                     return;
                 }
                 if (access.canHost) {
-                    switchToGameScreen();
+                    showHostingAccess();
                     return;
                 }
 
-                authStatus.textContent = 'Open the host’s lobby link to join for free. To start your own lobby, get hosting access.';
                 if (access.signedIn) {
                     showPurchaseButton(sessionId);
                 } else if (config.unsupportedApis?.some(api => api === 'authorize' || api === 'onAuthorized')) {
@@ -802,7 +894,18 @@
                     zoomLoginBtn.style.display = 'block';
                 }
             } catch {
-                // The SDK is unavailable in a regular browser.
+                if (!sessionId) return;
+                try {
+                    const response = await fetch('/auth/status', {
+                        headers: { Authorization: `Bearer ${sessionId}` }
+                    });
+                    if (!response.ok) return;
+                    const access = await response.json();
+                    if (access.paid) showHostingAccess();
+                    else if (access.authenticated) showPurchaseButton(sessionId);
+                } catch {
+                    authStatus.textContent = 'Could not check hosting access. Please try again.';
+                }
             }
         }
 
