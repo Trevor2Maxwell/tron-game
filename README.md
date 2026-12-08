@@ -6,7 +6,8 @@ A TRON-themed multiplayer light cycle game where you drive a bike leaving a ligh
 
 **ALWAYS check documentation first**:
 - See [DEPLOYMENT-CHECKLIST.md](DEPLOYMENT-CHECKLIST.md) for deployment requirements
-- Review [DEVELOPMENT.md](DEVELOPMENT.md) for development guidelines
+- Start with the [Light Cycle Battle developer guide](docs/developer-guide.md) for local setup, the code map and Zoom testing
+- Read [AGENTS.md](AGENTS.md) for repository and release instructions
 - Check existing files before making changes
 
 ## Features
