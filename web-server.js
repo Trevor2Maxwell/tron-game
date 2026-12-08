@@ -934,12 +934,14 @@ class GameState {
     }
 }
 
+const GAME_ORIGIN = 'https://light-cycle-battle.nerdmetrics.tech';
+
 // Zoom OAuth Configuration
 const ZOOM_CONFIG = {
     clientId: process.env.ZOOM_CLIENT_ID,
     clientSecret: process.env.ZOOM_CLIENT_SECRET,
-    homeUrl: 'https://tron-game-zoom.fly.dev/',
-    redirectUri: 'https://tron-game-zoom.fly.dev/auth/zoom/callback',
+    homeUrl: GAME_ORIGIN + '/',
+    redirectUri: GAME_ORIGIN + '/auth/zoom/callback',
     authUrl: 'https://zoom.us/oauth/authorize',
     tokenUrl: 'https://zoom.us/oauth/token'
 };
@@ -1268,12 +1270,11 @@ async function createHostingCheckout(req, res) {
 
     req.resume();
     try {
-        const origin = new URL(ZOOM_CONFIG.homeUrl).origin;
         const session = await stripe.checkout.sessions.create({
             mode: 'payment',
             line_items: [{ price: hostingPriceId, quantity: 1 }],
-            success_url: origin + '/payment-success?session_id={CHECKOUT_SESSION_ID}',
-            cancel_url: origin + '/payment-cancelled',
+            success_url: GAME_ORIGIN + '/payment-success?session_id={CHECKOUT_SESSION_ID}',
+            cancel_url: GAME_ORIGIN + '/payment-cancelled',
             customer_email: buyer.user_email,
             allow_promotion_codes: true,
             integration_identifier: 'light-cycle-battle-qjnvfrzb',
