@@ -34,7 +34,6 @@ let filePath = parsedUrl.pathname === '/' ? '/index.html' : decodeURIComponent(p
 const isDevMode = url.searchParams.get('dev') === 'true' || process.env.NODE_ENV !== 'production';
 
 // Usage: https://your-app.com/auth/zoom?dev=true
-// eg: https://tron-game-zoom.fly.dev/auth/zoom?dev=true
 ```
 
 ### OAuth Flow Debugging

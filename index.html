@@ -91,6 +91,10 @@
             margin: 3rem 0;
         }
 
+        .auth-status a {
+            color: inherit;
+        }
+
         .auth-status {
             margin: 1.5rem 0;
             font-size: 1.2rem;
@@ -474,7 +478,10 @@
 
             <div class="auth-section">
                 <div id="authStatus" class="auth-status" role="status">
-                    Open the host’s lobby link to join the game, or sign in.
+                    Light Cycle Battle is designed to be hosted from a Zoom meeting.
+                    To host, install it from the <a href="https://marketplace.zoom.us/">Zoom App Marketplace</a>
+                    and launch it from the Apps menu inside a Zoom meeting.
+                    If you’re joining a game, open the lobby link from your host.
                 </div>
 
                 <button id="zoomLoginBtn" class="zoom-login-btn" style="display: none;">
@@ -788,7 +795,7 @@
                 switchToGameScreen();
                 return;
             }
-            authStatus.textContent = 'Hosting is unlocked. Open the game from Apps inside a Zoom meeting to create a lobby.';
+            authStatus.textContent = 'Hosting is unlocked. Launch the game from the Apps menu inside a Zoom meeting to create a lobby.';
         }
 
         async function checkHostingAccess() {
@@ -870,6 +877,7 @@
                     authStatus.textContent = 'Zoom sign-in is unavailable. Update Zoom and reopen the app.';
                 } else {
                     zoomSdk.onAuthorized(finishZoomSignIn);
+                    authStatus.textContent = 'Sign in with Zoom to set up hosting.';
                     zoomLoginBtn.textContent = 'SIGN IN';
                     zoomLoginBtn.onclick = loginWithZoom;
                     zoomLoginBtn.style.display = 'block';

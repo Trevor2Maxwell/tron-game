@@ -30,8 +30,9 @@ The requested price is C$7.40 one time for the game host. Nerd Metrics hosts the
 - [ ] Configure the Production Zoom OAuth client on Fly.io and verify the Home URL, redirect URL, runtime secret, domain allow list, and HTTPS response headers. The versioned Fly.io config currently contains the Development Zoom client ID.
 - [ ] Implement verified Zoom launch context, the host entitlement check, server-enforced hosting privileges, and a guest path into the correct lobby. Enable Collaborate Mode, Play Together, and Guest Mode in the live Production configuration after they pass testing.
 - [ ] Set `STRIPE_HOSTING_PRICE_ID` on Fly.io to the active, one-time C$7.40 price ID in the live Stripe account the game uses. Make sure the reviewer's promotion code applies to that product.
-- [ ] Configure the Stripe webhook at `https://tron-game-zoom.fly.dev/webhook` for `checkout.session.completed` and `checkout.session.async_payment_succeeded`. Set the endpoint signing secret in Fly.io as `STRIPE_WEBHOOK_SECRET`. Confirm checkout opens from both the Zoom Apps panel and a meeting, and verify a completed 100%-off checkout unlocks hosting for the correct Zoom user.
-- [ ] Verify `nerdmetrics.tech` using Zoom's TXT record in Cloudflare DNS. If Zoom lists `fly.dev`, request manual approval for `tron-game-zoom.fly.dev` through [Zoom domain verification](https://developers.zoom.us/docs/distribute/app-submission/verify-domains/).
+- [ ] Configure the Stripe webhook at `https://light-cycle-battle.nerdmetrics.tech/webhook` for `checkout.session.completed` and `checkout.session.async_payment_succeeded`. Set the endpoint signing secret in Fly.io as `STRIPE_WEBHOOK_SECRET`. Confirm checkout opens from both the Zoom Apps panel and a meeting, and verify a completed 100%-off checkout unlocks hosting for the correct Zoom user.
+- [ ] Set the Zoom Production Home URL to `https://light-cycle-battle.nerdmetrics.tech/` and the OAuth Redirect URL to `https://light-cycle-battle.nerdmetrics.tech/auth/zoom/callback`. Add the game hostname to the Surface domain allow list and the matching URLs to the OAuth allow list. Coordinate these settings with the Fly.io release and test in-client sign-in and browser invitations.
+- [ ] Under **Publish your app → App Submission → Verify Domains**, verify whichever hostnames Zoom lists using the exact TXT record it provides in Cloudflare DNS. Review any remaining submission URLs on the old Fly hostname. [Zoom domain verification](https://developers.zoom.us/docs/distribute/app-submission/verify-domains/).
 - [ ] Confirm the release name and commercial-use rights for the graphics, music, and other assets featured in the app.
 - [ ] Verify the uninstall notification and its effect on stored Zoom data. Review remaining logs for sensitive data and remove public test-mode access from production.
 
@@ -142,15 +143,14 @@ flyctl status
 flyctl logs
 
 # Test URLs
-# Normal: https://tron-game-zoom.fly.dev/
-# DEV MODE: https://tron-game-zoom.fly.dev/auth/zoom?dev=true
+# Normal: https://light-cycle-battle.nerdmetrics.tech/
 ```
 
 ## Post-Deployment Verification:
 
 ### Must Test After Every Deploy:
 1. **Welcome screen loads** - Check GIF plays
-2. **Login button works** - Redirects to Zoom
+2. **In-Zoom sign-in works** - Open the game from a Zoom meeting and sign in
 3. **OAuth flow complete** - Returns with status
 4. **Payment gate works** - Blocks unpaid users
 5. **Game screen loads** - After successful auth
@@ -166,7 +166,7 @@ flyctl logs
 grep -n "screen" index.html
 
 # Test GIF loading
-curl -I https://tron-game-zoom.fly.dev/Tron%20sample.gif
+curl -I https://light-cycle-battle.nerdmetrics.tech/Tron%20sample.gif
 ```
 
 ## Global Rules for Future Changes:
