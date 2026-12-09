@@ -2,6 +2,15 @@
 
 Start here when changing the Zoom game. Read the [repository instructions](../AGENTS.md) for pull requests and production releases.
 
+## Pattern for new Nerd Metrics Zoom games
+
+- Design for remote play in a shared Zoom meeting. Each player uses their own device. Coordinate the game on the server so the group gets the feel of couch co-op while each player keeps their own controls and private inputs.
+- Let the host sign in through Zoom and manage the lobby, invitations, and rounds. Verify the host’s Zoom identity, meeting context, and hosting access on the server. Guests can join from a browser using the host’s invite link.
+- Package each game in Docker for its own Fly.io app. Keep the public library listing, instructions, support, and policies on the Nerd Metrics website.
+- Playtest with a host and guests on separate devices in a real Zoom meeting. For simultaneous games, check that players can work independently, that submissions advance everyone together, and that hidden material appears at the intended reveal.
+
+Drawing Telephone uses this pattern. Each player starts with a different prompt. Everyone draws or guesses at the same time, and each completed entry passes one seat to the right. After each chain visits every seat, the game reveals the whole progression. Custom prompts and used-prompt tracking belong to the active room.
+
 ## Where to make changes
 
 | Area | Files |
